@@ -1,0 +1,1717 @@
+import http from "node:http";
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import * as A from "./lib/analytics.js";
+import {
+  AccessError,
+  MAX_BINDINGS,
+  allowedFunnels,
+  checkCategoryAccess,
+  mostActiveCategory,
+  planVisibleInScope,
+  resolveScope,
+} from "./lib/access.js";
+import { loadEnvUpwards } from "./lib/env.js";
+import { createPlanStore, PlanError } from "./lib/plans.js";
+import { createPortalClient, PortalError } from "./lib/portal.js";
+import { createSettingsStore, SettingsConflict } from "./lib/settings.js";
+import { buildSnapshot, SNAPSHOT_STEPS } from "./lib/snapshot.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const KEY_FROM_ENVIRONMENT = Boolean(process.env.BITRIX_API_KEY);
+const ENV_FILE = loadEnvUpwards(__dirname);
+
+const PORT = process.env.PORT || 3000;
+const BASE = process.env.BITRIX_API_BASE_URL || "";
+const KEY = process.env.BITRIX_API_KEY || "";
+const DOMAIN = process.env.BITRIX_PORTAL_DOMAIN || "";
+const PUBLIC_DIR = path.join(__dirname, "public");
+const DATA_DIR = process.env.DATA_DIR || (existsSync("/data") ? "/data" : path.join(__dirname, "data"));
+const PORTAL_TIMEOUT_MS = Number(process.env.PORTAL_TIMEOUT_MS || 180_000);
+const REFRESH_MS = Number(process.env.REFRESH_MS || 5 * 60_000);
+
+// Кто имеет право открывать приложение в iframe: платформа Вайбкода и сам портал.
+// Широкий `*` отключает защиту от clickjacking, поэтому origin'ы перечислены явно.
+const FRAME_ANCESTORS = [
+  "'self'",
+  "https://vibecode.bitrix24.tech",
+  DOMAIN ? `https://${DOMAIN}` : null,
+]
+  .filter(Boolean)
+  .join(" ");
+const CONTENT_SECURITY_POLICY =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+  "img-src 'self' data:; connect-src 'self'; " +
+  `frame-ancestors ${FRAME_ANCESTORS}; base-uri 'none'; form-action 'self'`;
+
+// Аварийный список администраторов Пульта: платформенная роль ADMIN остаётся
+// главной, но владельцу портала можно выдать доступ явно, без смены роли.
+const ADMIN_ALLOWLIST = new Set(
+  String(process.env.PULT_ADMIN_IDS || "")
+    .split(/[,\s]+/)
+    .map((v) => v.trim())
+    .filter((v) => /^\d+$/.test(v))
+    .map(Number),
+);
+if (ADMIN_ALLOWLIST.size) console.log(`[pult] admin allowlist: ${[...ADMIN_ALLOWLIST].join(", ")}`);
+
+console.log(
+  KEY
+    ? `portal key loaded from ${KEY_FROM_ENVIRONMENT ? "the environment" : ENV_FILE}`
+    : `NO portal key: ${ENV_FILE ? `${ENV_FILE} has no BITRIX_API_KEY` : "no .env found and none in the environment"}` +
+        " — /api/* will report the missing key until it appears",
+);
+console.log(`[pult] data dir: ${DATA_DIR}`);
+
+const portal = createPortalClient({ baseUrl: BASE, key: KEY, timeoutMs: PORTAL_TIMEOUT_MS });
+const planStore = createPlanStore({ dataDir: DATA_DIR });
+const settingsStore = createSettingsStore({ dataDir: DATA_DIR });
+
+// Права ключа видны только на платформенной карточке ключа (/me), не в портале.
+// Пишем их в лог и отдаём в /api/health — по ним сразу понятно, чего не хватает.
+const keyInfo = { scopes: null, portal: null, checkedAt: null, error: null };
+async function probeKey() {
+  if (!KEY || !BASE) return;
+  try {
+    const answer = await portal.get("/me");
+    const payload = answer.payload ?? {};
+    keyInfo.scopes = Array.isArray(payload.scopes) ? payload.scopes : (payload.scopes ?? null);
+    keyInfo.portal = payload.portal ?? null;
+    keyInfo.checkedAt = new Date().toISOString();
+    keyInfo.error = null;
+    console.log(`[pult] key card: portal=${keyInfo.portal ?? "?"} scopes=${JSON.stringify(keyInfo.scopes)}`);
+  } catch (err) {
+    keyInfo.error = err?.code ?? err?.kind ?? "error";
+    console.log(`[pult] key card unavailable: ${keyInfo.error} ${err?.message ?? ""}`);
+  }
+}
+
+const TEXT_BY_KIND = {
+  no_key: "Приложение запущено без ключа приложения — данные портала недоступны.",
+  timeout: "Портал отвечает дольше обычного, данные ещё не обновились. Он под нагрузкой — попробуйте через несколько минут.",
+  unreachable: "Не удалось связаться с порталом. Похоже на временный сбой сети.",
+  rate_limited: "Слишком много запросов к порталу. Данные обновятся через несколько минут.",
+  denied: "Ключ приложения больше не действует: он отозван, истёк или недействителен.",
+  no_portal_access:
+    "У ключа приложения нет действующего подключения к порталу Битрикс24. Причина видна на странице ключа в кабинете VibeCode; иногда доступ должен выдать администратор портала. Переподключать Битрикс24 не нужно: у приложения свой ключ.",
+  scope_denied: "Ключу приложения не хватает права на эти данные.",
+  read_only_key: "Ключ приложения открыт только на чтение, поэтому запись не выполнена.",
+  access_denied: "Битрикс24 отказал в доступе: у сотрудника, от имени которого работает приложение, нет прав на эти данные.",
+  tariff: "Тариф портала Битрикс24 не включает эту возможность.",
+  forbidden: "Платформа VibeCode отказала в доступе к данным портала.",
+  portal_error: "Портал вернул ошибку при запросе данных.",
+};
+
+function failureText(error) {
+  if (!error) return null;
+  if (error.userMessage) return error.userMessage;
+  if (error.kind === "scope_denied" && error.scope) return `Ключу приложения не хватает права «${error.scope}».`;
+  return TEXT_BY_KIND[error.kind] || TEXT_BY_KIND.portal_error;
+}
+
+// ---- фоновая сборка снимка -------------------------------------------------
+function freshProgress() {
+  return {
+    steps: SNAPSHOT_STEPS.map((step) => ({ ...step, status: "pending", detail: "" })),
+    startedAt: null,
+    finishedAt: null,
+    current: null,
+  };
+}
+
+const snapshot = {
+  data: null,
+  at: 0,
+  error: null,
+  building: false,
+  lastDurationMs: null,
+  progress: freshProgress(),
+};
+let lastForcedRefreshAt = 0;
+
+async function refresh() {
+  if (snapshot.building) return;
+  snapshot.building = true;
+  snapshot.progress = freshProgress();
+  snapshot.progress.startedAt = new Date().toISOString();
+  const startedAt = Date.now();
+  try {
+    snapshot.data = await buildSnapshot(portal, {
+      onProgress: (key, detail) => {
+        const index = snapshot.progress.steps.findIndex((step) => step.key === key);
+        if (index < 0) return;
+        snapshot.progress.steps.forEach((step, i) => {
+          if (i < index && step.status !== "done") step.status = "done";
+        });
+        const step = snapshot.progress.steps[index];
+        step.status = detail ? "done" : "running";
+        if (detail) step.detail = detail;
+        snapshot.progress.current = detail ? null : key;
+      },
+    });
+    snapshot.at = Date.now();
+    snapshot.error = null;
+    snapshot.lastDurationMs = Date.now() - startedAt;
+    snapshot.progress.steps.forEach((step) => {
+      step.status = "done";
+    });
+    snapshot.progress.current = null;
+  } catch (err) {
+    const running = snapshot.progress.steps.find((step) => step.status === "running");
+    if (running) {
+      running.status = "failed";
+      running.detail = "не удалось прочитать";
+    }
+    snapshot.progress.current = null;
+    snapshot.error = {
+      kind: err?.kind ?? "portal_error",
+      message: err?.message ?? String(err),
+      code: err?.code ?? null,
+      scope: err?.scope ?? null,
+      userMessage: err?.userMessage ?? null,
+    };
+    console.log(
+      `[snapshot] refresh failed: ${snapshot.error.kind}${snapshot.error.code ? ` (${snapshot.error.code})` : ""} — ${snapshot.error.message}`,
+    );
+  } finally {
+    snapshot.progress.finishedAt = new Date().toISOString();
+    snapshot.building = false;
+  }
+}
+
+// ---- разбор фильтров -------------------------------------------------------
+function defaultCategoryId(snap, allowedIds = null, options = {}) {
+  // Показываем не «главную» воронку из настроек, а ту, где действительно идёт работа:
+  // пустой экран по умолчанию читается как «приложение не работает».
+  // Фильтры менеджера и отдела учитываются, иначе auto открывал бы воронку без его сделок.
+  return mostActiveCategory(snap?.funnels ?? [], snap?.deals ?? [], {
+    allowed: allowedIds,
+    managerId: options.managerId ?? null,
+    departmentUserIds: options.departmentUserIds ?? null,
+  });
+}
+
+function parseFilters(query, snap, scope = null) {
+  const allowedSet =
+    scope && scope.mode !== "ADMIN" ? new Set((scope.allowed ?? []).map(Number)) : null;
+  const range = A.periodRange(
+    query.get("preset") || "month",
+    new Date(),
+    query.get("from"),
+    query.get("to"),
+  );
+  const rawManager = query.get("managerId");
+  const managerId = rawManager && rawManager !== "all" ? Number(rawManager) : null;
+  const departmentId = query.get("departmentId") || null;
+  const rawCategory = query.get("categoryId");
+  const categoryId =
+    rawCategory === null || rawCategory === "" || rawCategory === "auto"
+      ? defaultCategoryId(snap, allowedSet, {
+          managerId,
+          departmentUserIds: departmentUserIds(snap, departmentId),
+        })
+      : rawCategory === "all"
+        ? null
+        : Number(rawCategory);
+  return { range, categoryId, managerId, departmentId, allowedCategories: allowedSet };
+}
+
+function departmentUserIds(snap, departmentId) {
+  if (!departmentId) return null;
+  const department = snap.departments?.find((d) => String(d.id) === String(departmentId));
+  return department ? new Set(department.userIds.map(Number)) : new Set();
+}
+
+function filterDeals(snap, filters) {
+  const allowed = departmentUserIds(snap, filters.departmentId);
+  return snap.deals.filter((deal) => {
+    if (filters.allowedCategories && !filters.allowedCategories.has(Number(deal.categoryId))) return false;
+    if (filters.categoryId !== null && filters.categoryId !== undefined && deal.categoryId !== filters.categoryId) {
+      return false;
+    }
+    if (filters.managerId !== null && filters.managerId !== undefined && deal.assignedById !== filters.managerId) {
+      return false;
+    }
+    if (allowed && !allowed.has(deal.assignedById)) return false;
+    return true;
+  });
+}
+
+// ---- кто открыл приложение -------------------------------------------------
+// Личность приходит только от шлюза платформы: входящие X-Vibe-* срезаются шлюзом,
+// клиент их подделать не может. Локальный режим включается отдельной переменной.
+function identityFrom(req) {
+  const rawId = req.headers["x-vibe-user-id"];
+  const gateway = typeof rawId === "string" && rawId.length > 0;
+  const userId = gateway && /^\d+$/.test(rawId) ? Number(rawId) : null;
+  const rawName = req.headers["x-vibe-user-name-encoded"];
+  let name = "";
+  if (typeof rawName === "string" && rawName) {
+    try {
+      name = decodeURIComponent(rawName);
+    } catch {
+      name = "";
+    }
+  }
+  const role = String(req.headers["x-vibe-user-role"] ?? "").toUpperCase();
+
+  if (!gateway && process.env.PULT_LOCAL_ADMIN === "1") {
+    return {
+      userId: null,
+      name: "Локальный администратор",
+      role: "ADMIN",
+      isAdmin: true,
+      adminSource: "local",
+      gateway: false,
+    };
+  }
+  const byRole = role === "ADMIN";
+  const byList = userId !== null && ADMIN_ALLOWLIST.has(userId);
+  return {
+    userId,
+    name,
+    role,
+    isAdmin: byRole || byList,
+    adminSource: byRole ? "role" : byList ? "allowlist" : null,
+    gateway,
+  };
+}
+
+function departmentIdsOf(snap, userId) {
+  if (!userId || !snap) return [];
+  const user = snap.users.find((u) => u.id === userId);
+  return user?.departmentIds ?? [];
+}
+
+async function scopeFor(snap, identity) {
+  const bindings = await settingsStore.list();
+  const departmentIds = departmentIdsOf(snap, identity.userId);
+  const scope = resolveScope(bindings, { ...identity, departmentIds }, snap.funnels);
+  return { ...scope, departmentIds };
+}
+
+function noAccessBody(scope) {
+  return {
+    error:
+      scope?.mode === "NONE"
+        ? "Нет доступа к воронкам. Обратитесь к администратору."
+        : "Эта воронка вам не назначена. Обратитесь к администратору.",
+    kind: "no_access",
+  };
+}
+
+// ---- именование и карточки -------------------------------------------------
+function managerName(snap, id) {
+  if (!id) return "Не назначен";
+  return snap.userById?.get(id)?.name || `Сотрудник ${id}`;
+}
+
+function companyName(snap, id) {
+  if (!id) return "";
+  return snap.companyById?.get(id) || `Компания ${id}`;
+}
+
+function stageName(snap, stageId, categoryId) {
+  const stage = snap.stages.find((s) => s.code === stageId && (categoryId === undefined || s.categoryId === categoryId));
+  return stage?.name || stageId || "—";
+}
+
+function funnelName(snap, categoryId) {
+  return snap.funnels.find((f) => f.id === categoryId)?.name || "Воронка";
+}
+
+function dealUrl(id) {
+  return DOMAIN ? `https://${DOMAIN}/crm/deal/details/${id}/` : null;
+}
+
+function dealCard(snap, deal, now = new Date()) {
+  const activity = snap.activityByDeal.get(deal.id);
+  return {
+    id: deal.id,
+    title: deal.title,
+    amount: deal.amount,
+    currency: deal.currency,
+    companyId: deal.companyId,
+    company: companyName(snap, deal.companyId),
+    managerId: deal.assignedById,
+    manager: managerName(snap, deal.assignedById),
+    categoryId: deal.categoryId,
+    category: funnelName(snap, deal.categoryId),
+    stageId: deal.stageId,
+    stage: stageName(snap, deal.stageId, deal.categoryId),
+    semantic: deal.stageSemanticId,
+    createdAt: deal.createdAt,
+    closedAt: deal.closedAt,
+    updatedAt: deal.updatedAt,
+    stageAge: A.stageAgeDays(deal, snap.stageEnteredAt, now),
+    lastDoneAt: activity?.lastDoneAt ?? null,
+    lastSubject: activity?.lastSubject ?? "",
+    nextAt: activity?.nextAt ?? null,
+    nextSubject: activity?.nextSubject ?? "",
+    url: dealUrl(deal.id),
+  };
+}
+
+function freshness() {
+  return {
+    builtAt: snapshot.at ? new Date(snapshot.at).toISOString() : null,
+    ageMs: snapshot.at ? Date.now() - snapshot.at : null,
+    building: snapshot.building,
+    refreshMs: REFRESH_MS,
+    progress: snapshot.progress,
+    warning: snapshot.error ? failureText(snapshot.error) : null,
+    errorKind: snapshot.error?.kind ?? null,
+    quality: snapshot.data?.quality ?? null,
+  };
+}
+
+function emptyContext(filters) {
+  return {
+    range: {
+      preset: filters.range.preset,
+      from: filters.range.from.toISOString(),
+      to: filters.range.to.toISOString(),
+      prevFrom: filters.range.prevFrom.toISOString(),
+      prevTo: filters.range.prevTo.toISOString(),
+      label: filters.range.label,
+    },
+    filters: {
+      categoryId: filters.categoryId,
+      managerId: filters.managerId,
+      departmentId: filters.departmentId,
+    },
+  };
+}
+
+// ---- экраны ----------------------------------------------------------------
+async function screen01(snap, filters, now) {
+  const deals = filterDeals(snap, filters);
+  const sales = A.salesInPeriod(deals, filters.range, snap.successEntryByDeal);
+  const prevSales = A.salesInPeriod(
+    deals,
+    { from: filters.range.prevFrom, to: filters.range.prevTo },
+    snap.successEntryByDeal,
+  );
+  const summary = A.summarizeSales(sales);
+  const prev = A.summarizeSales(prevSales);
+  const outcomes = A.outcomesInPeriod(deals, filters.range, snap.successEntryByDeal, snap.failEntryByDeal);
+  const closedTotal = outcomes.success.length + outcomes.fail.length;
+  const winRate = closedTotal ? (outcomes.success.length / closedTotal) * 100 : null;
+  const active = deals.filter((d) => d.stageSemanticId === "P");
+
+  const plans = await planStore.list();
+  const revenuePlan = A.budgetFact(plans, {
+    metric: "REVENUE",
+    scopeType: "FUNNEL",
+    scopeId: filters.categoryId === null ? "ALL" : filters.categoryId,
+    range: filters.range,
+  });
+  const revenuePlanFact = A.planFact({ plan: revenuePlan, fact: summary.revenue, range: filters.range, now });
+
+  const team = A.groupSales(sales, (s) => s.assignedById).map((row) => ({
+    managerId: row.key,
+    manager: managerName(snap, row.key),
+    revenue: row.revenue,
+    count: row.count,
+    avg: row.avg,
+    share: row.share,
+  }));
+
+  const funnel = A.funnelSnapshot(deals, snap.stages, filters.categoryId, snap.stageEnteredAt, now).map((stage) => ({
+    ...stage,
+    share: active.reduce((sum, d) => sum + (Number(d.amount) || 0), 0)
+      ? (stage.sum / active.reduce((sum, d) => sum + (Number(d.amount) || 0), 0)) * 100
+      : 0,
+  }));
+
+  const signals = A.attentionSignals(deals, {
+    activityByDeal: snap.activityByDeal,
+    stageEnteredAt: snap.stageEnteredAt,
+    now,
+  });
+
+  return {
+    ...emptyContext(filters),
+    screen: "01",
+    freshness: freshness(),
+    kpi: {
+      revenue: summary.revenue,
+      revenueDelta: A.comparePeriods(summary.revenue, prev.revenue),
+      salesCount: summary.count,
+      countDelta: A.comparePeriods(summary.count, prev.count),
+      avgCheck: summary.avg,
+      avgDelta: A.comparePeriods(summary.avg, prev.avg),
+      winRate,
+      plan: revenuePlanFact,
+    },
+    active: {
+      count: active.length,
+      sum: active.reduce((sum, d) => sum + (Number(d.amount) || 0), 0),
+      stuck: signals.find((s) => s.key === "stuck")?.count ?? 0,
+    },
+    attention: signals,
+    dynamics: A.dynamics(sales, filters.range, "auto"),
+    team: team.slice(0, 8),
+    funnel,
+    outcomes: {
+      success: outcomes.success.length,
+      fail: outcomes.fail.length,
+      successSum: outcomes.success.reduce((s, d) => s + (Number(d.amount) || 0), 0),
+      failSum: outcomes.fail.reduce((s, d) => s + (Number(d.amount) || 0), 0),
+    },
+    topDeals: A.sortDealsForList(sales).slice(0, 5).map((d) => dealCard(snap, d, now)),
+    // Список «последние сделки» — независимо от периода продаж: свежие по дате создания.
+    recentDeals: A.recentDeals(deals, { limit: 20 }).map((d) => dealCard(snap, d, now)),
+  };
+}
+
+async function screen02(snap, filters, now) {
+  const deals = filterDeals(snap, filters);
+  const sales = A.salesInPeriod(deals, filters.range, snap.successEntryByDeal);
+  const prevSales = A.salesInPeriod(
+    deals,
+    { from: filters.range.prevFrom, to: filters.range.prevTo },
+    snap.successEntryByDeal,
+  );
+  const summary = A.summarizeSales(sales);
+  const prev = A.summarizeSales(prevSales);
+
+  const byManager = A.groupSales(sales, (s) => s.assignedById).map((row) => ({
+    managerId: row.key,
+    manager: managerName(snap, row.key),
+    revenue: row.revenue,
+    count: row.count,
+    avg: row.avg,
+    median: row.median,
+    share: row.share,
+  }));
+  const byCompany = A.groupSales(sales, (s) => s.companyId || "").map((row) => ({
+    companyId: row.key,
+    company: companyName(snap, row.key),
+    revenue: row.revenue,
+    count: row.count,
+    share: row.share,
+  }));
+
+  return {
+    ...emptyContext(filters),
+    screen: "02",
+    freshness: freshness(),
+    kpi: {
+      revenue: summary.revenue,
+      revenueDelta: A.comparePeriods(summary.revenue, prev.revenue),
+      count: summary.count,
+      countDelta: A.comparePeriods(summary.count, prev.count),
+      avg: summary.avg,
+      avgDelta: A.comparePeriods(summary.avg, prev.avg),
+      median: summary.median,
+      medianPrev: prev.median,
+      max: summary.max,
+      topShare: summary.topShare,
+      concentrated: summary.concentrated,
+    },
+    dynamics: A.dynamics(sales, filters.range, "auto"),
+    sizeDistribution: A.sizeDistribution(sales),
+    byManager,
+    byCompany: byCompany.slice(0, 12),
+    sales: A.sortDealsForList(sales).slice(0, 300).map((deal) => ({
+      ...dealCard(snap, deal, now),
+      saleDate: deal.saleDate.toISOString(),
+    })),
+  };
+}
+
+async function screen03(snap, filters, now) {
+  const deals = filterDeals(snap, filters);
+  const sales = A.salesInPeriod(deals, filters.range, snap.successEntryByDeal);
+  const summary = A.summarizeSales(sales);
+  const plans = await planStore.list();
+  const funnelScope = filters.categoryId === null ? "ALL" : filters.categoryId;
+
+  const revenuePlan = A.budgetFact(plans, {
+    metric: "REVENUE",
+    scopeType: "FUNNEL",
+    scopeId: funnelScope,
+    range: filters.range,
+  });
+  const countPlan = A.budgetFact(plans, {
+    metric: "SUCCESS_DEALS_COUNT",
+    scopeType: "FUNNEL",
+    scopeId: funnelScope,
+    range: filters.range,
+  });
+
+  const revenue = A.planFact({ plan: revenuePlan, fact: summary.revenue, range: filters.range, now });
+  const count = A.planFact({ plan: countPlan, fact: summary.count, range: filters.range, now });
+
+  const managerSales = A.groupSales(sales, (s) => s.assignedById);
+  const managerFacts = new Map(managerSales.map((row) => [Number(row.key), row]));
+  const managerIds = new Set([...managerFacts.keys()]);
+  for (const plan of plans) {
+    if (plan.scopeType === "MANAGER") managerIds.add(Number(plan.scopeId));
+  }
+  const managers = [...managerIds]
+    .filter((id) => id)
+    .map((id) => {
+      const fact = managerFacts.get(id) ?? { revenue: 0, count: 0 };
+      const planRevenue = A.budgetFact(plans, {
+        metric: "REVENUE",
+        scopeType: "MANAGER",
+        scopeId: id,
+        range: filters.range,
+      });
+      const planCount = A.budgetFact(plans, {
+        metric: "SUCCESS_DEALS_COUNT",
+        scopeType: "MANAGER",
+        scopeId: id,
+        range: filters.range,
+      });
+      const revenuePF = A.planFact({ plan: planRevenue, fact: fact.revenue, range: filters.range, now });
+      const countPF = A.planFact({ plan: planCount, fact: fact.count, range: filters.range, now });
+      return {
+        managerId: id,
+        manager: managerName(snap, id),
+        revenue: { ...revenuePF },
+        count: { ...countPF },
+      };
+    })
+    .sort((a, b) => b.revenue.fact - a.revenue.fact);
+
+  const gapDeals = A.potentialDeals(deals, {
+    stages: snap.stages,
+    stageEnteredAt: snap.stageEnteredAt,
+    activityByDeal: snap.activityByDeal,
+    categoryId: filters.categoryId,
+    now,
+    limit: 25,
+  });
+
+  return {
+    ...emptyContext(filters),
+    screen: "03",
+    freshness: freshness(),
+    plansPresent: Boolean(revenuePlan || countPlan),
+    revenue,
+    count,
+    trajectory: A.pfaTrajectory(sales, filters.range, revenuePlan, now),
+    managers,
+    gap: {
+      hasPlan: Boolean(revenuePlan),
+      remaining: revenue.remaining,
+      deals: gapDeals.map((deal) => ({ ...dealCard(snap, deal, now), stageAge: deal.stageAge })),
+    },
+    activePlans: plans
+      .filter((p) => p.status !== "CLOSED" && p.periodFrom <= filters.range.to.toISOString().slice(0, 10))
+      .slice(0, 40),
+  };
+}
+
+async function screen04(snap, filters, now) {
+  const deals = filterDeals(snap, filters);
+  const active = deals.filter((d) => d.stageSemanticId === "P");
+  const stageFilter = (row) => filters.categoryId === null || row.categoryId === filters.categoryId;
+
+  const historyIds = new Set(deals.map((d) => d.id));
+  const history = snap.history.filter((row) => historyIds.has(row.ownerId) && stageFilter(row));
+  const movement = A.stageMovement(history, filters.range, snap.stages, new Map(deals.map((d) => [d.id, d]))).filter(
+    (row) => filters.categoryId === null || row.categoryId === filters.categoryId,
+  );
+  const snapshotStages = A.funnelSnapshot(deals, snap.stages, filters.categoryId, snap.stageEnteredAt, now);
+  const movementByCode = new Map(movement.map((row) => [row.code, row]));
+  const stages = snapshotStages.map((stage) => ({ ...stage, movement: movementByCode.get(stage.code) ?? null }));
+
+  const outcomes = A.outcomesInPeriod(deals, filters.range, snap.successEntryByDeal, snap.failEntryByDeal);
+  const prevOutcomes = A.outcomesInPeriod(
+    deals,
+    { from: filters.range.prevFrom, to: filters.range.prevTo },
+    snap.successEntryByDeal,
+    snap.failEntryByDeal,
+  );
+
+  const cycleOf = (rows) => {
+    const values = [];
+    for (const deal of rows) {
+      const start = snap.firstWorkEntry.get(deal.id);
+      if (!start) continue;
+      values.push(Math.max(0, (new Date(deal.at) - new Date(start)) / A.DAY_MS));
+    }
+    return {
+      avg: values.length ? values.reduce((s, v) => s + v, 0) / values.length : null,
+      median: values.length ? A.median(values) : null,
+      sample: values.length,
+    };
+  };
+
+  const startedInPeriod = (rows) =>
+    rows.filter((deal) => {
+      const start = snap.firstWorkEntry.get(deal.id);
+      return start && new Date(start) >= filters.range.from;
+    }).length;
+
+  const periodHistory = new Set(history.filter((row) => A.inRange(row.at, filters.range.from, filters.range.to)).map((row) => row.ownerId));
+  const noMovement = active.filter((deal) => !periodHistory.has(deal.id));
+
+  const ageBuckets = A.ageDistribution(active, (deal) => A.stageAgeDays(deal, snap.stageEnteredAt, now));
+
+  return {
+    ...emptyContext(filters),
+    screen: "04",
+    freshness: freshness(),
+    stages,
+    totals: {
+      activeCount: active.length,
+      activeSum: active.reduce((sum, d) => sum + (Number(d.amount) || 0), 0),
+      success: outcomes.success.length,
+      successSum: outcomes.success.reduce((s, d) => s + (Number(d.amount) || 0), 0),
+      fail: outcomes.fail.length,
+      failSum: outcomes.fail.reduce((s, d) => s + (Number(d.amount) || 0), 0),
+      prevSuccess: prevOutcomes.success.length,
+      prevFail: prevOutcomes.fail.length,
+    },
+    cycle: { success: cycleOf(outcomes.success), fail: cycleOf(outcomes.fail) },
+    startedInPeriod: { success: startedInPeriod(outcomes.success), fail: startedInPeriod(outcomes.fail) },
+    noMovement: {
+      count: noMovement.length,
+      sum: noMovement.reduce((sum, d) => sum + (Number(d.amount) || 0), 0),
+    },
+    ageBuckets,
+    historyAvailable: snap.quality.historyAvailable,
+  };
+}
+
+async function screen05(snap, filters, now) {
+  const deals = filterDeals(snap, filters);
+  const dealsById = new Map(deals.map((deal) => [deal.id, deal]));
+  const funnels =
+    filters.categoryId === null
+      ? snap.funnels.filter((funnel) => deals.some((deal) => deal.categoryId === funnel.id))
+      : snap.funnels.filter((funnel) => funnel.id === filters.categoryId);
+  const prevRange = { from: filters.range.prevFrom, to: filters.range.prevTo };
+
+  const cohorts = funnels.map((funnel) => {
+    const current = A.conversionCohorts(snap.history, snap.stages, dealsById, filters.range, {
+      categoryId: funnel.id,
+    });
+    const previous = A.conversionCohorts(snap.history, snap.stages, dealsById, prevRange, {
+      categoryId: funnel.id,
+    });
+    const prevByKey = new Map(previous.points.map((point) => [point.key, point]));
+    return {
+      categoryId: funnel.id,
+      category: funnel.name,
+      stagesCount: current.stagesCount,
+      points: current.points.map((point) => ({
+        ...point,
+        conversionPctPrev: prevByKey.get(point.key)?.conversionPct ?? null,
+      })),
+      totals: current.totals,
+    };
+  });
+
+  return {
+    ...emptyContext(filters),
+    screen: "05",
+    freshness: freshness(),
+    cohorts,
+    historyAvailable: snap.quality.historyAvailable,
+  };
+}
+
+async function screen06(snap, filters, now) {
+  const deals = filterDeals(snap, filters);
+  const sales = A.salesInPeriod(deals, filters.range, snap.successEntryByDeal);
+  const prevSales = A.salesInPeriod(
+    deals,
+    { from: filters.range.prevFrom, to: filters.range.prevTo },
+    snap.successEntryByDeal,
+  );
+  const plans = await planStore.list();
+  const result = A.managerBreakdown(deals, {
+    sales,
+    prevSales,
+    plans,
+    range: filters.range,
+    now,
+    activityByDeal: snap.activityByDeal,
+    stageEnteredAt: snap.stageEnteredAt,
+    successEntryByDeal: snap.successEntryByDeal,
+    failEntryByDeal: snap.failEntryByDeal,
+  });
+
+  return {
+    ...emptyContext(filters),
+    screen: "06",
+    freshness: freshness(),
+    managers: result.managers.map((row) => ({
+      ...row,
+      manager: managerName(snap, row.managerId),
+      departmentIds: snap.userById.get(row.managerId)?.departmentIds ?? [],
+    })),
+    totals: result.totals,
+    previous: result.previous,
+    sort: "revenue",
+    activitiesAvailable: snap.quality.activitiesAvailable,
+    activitiesPartial: Boolean(snap.quality.activitiesPartial),
+    historyAvailable: snap.quality.historyAvailable,
+  };
+}
+
+async function screen07(snap, filters, now) {
+  const managerId = filters.managerId ? Number(filters.managerId) : null;
+  const plans = await planStore.list();
+
+  if (!managerId) {
+    const deals = filterDeals(snap, filters);
+    const sales = A.salesInPeriod(deals, filters.range, snap.successEntryByDeal);
+    const result = A.managerBreakdown(deals, {
+      sales,
+      plans,
+      range: filters.range,
+      now,
+      activityByDeal: snap.activityByDeal,
+      stageEnteredAt: snap.stageEnteredAt,
+      successEntryByDeal: snap.successEntryByDeal,
+      failEntryByDeal: snap.failEntryByDeal,
+    });
+    return {
+      ...emptyContext(filters),
+      screen: "07",
+      freshness: freshness(),
+      needsManager: true,
+      managers: result.managers.map((row) => ({
+        managerId: row.managerId,
+        manager: managerName(snap, row.managerId),
+        revenue: row.revenue,
+        count: row.count,
+        activeCount: row.active.count,
+      })),
+    };
+  }
+
+  const deals = filterDeals(snap, { ...filters, managerId });
+  const sales = A.salesInPeriod(deals, filters.range, snap.successEntryByDeal);
+  const prevSales = A.salesInPeriod(
+    deals,
+    { from: filters.range.prevFrom, to: filters.range.prevTo },
+    snap.successEntryByDeal,
+  );
+  const summary = A.summarizeSales(sales);
+  const prevSummary = A.summarizeSales(prevSales);
+  const outcomes = A.outcomesInPeriod(
+    deals,
+    filters.range,
+    snap.successEntryByDeal,
+    snap.failEntryByDeal,
+  );
+  const prevOutcomes = A.outcomesInPeriod(
+    deals,
+    { from: filters.range.prevFrom, to: filters.range.prevTo },
+    snap.successEntryByDeal,
+    snap.failEntryByDeal,
+  );
+  const closed = outcomes.success.length + outcomes.fail.length;
+  const prevClosed = prevOutcomes.success.length + prevOutcomes.fail.length;
+  const revenuePlan = A.budgetFact(plans, {
+    metric: "REVENUE",
+    scopeType: "MANAGER",
+    scopeId: managerId,
+    range: filters.range,
+  });
+  const countPlan = A.budgetFact(plans, {
+    metric: "SUCCESS_DEALS_COUNT",
+    scopeType: "MANAGER",
+    scopeId: managerId,
+    range: filters.range,
+  });
+  const active = deals.filter((deal) => deal.stageSemanticId === "P");
+  const signals = A.attentionSignals(deals, {
+    activityByDeal: snap.activityByDeal,
+    stageEnteredAt: snap.stageEnteredAt,
+    now,
+  });
+  const withNext = active.filter((deal) => {
+    const next = new Date(snap.activityByDeal.get(deal.id)?.nextAt ?? 0);
+    return !Number.isNaN(next.getTime()) && next > now;
+  }).length;
+  const overdue = active.filter((deal) => {
+    const next = new Date(snap.activityByDeal.get(deal.id)?.nextAt ?? 0);
+    return !Number.isNaN(next.getTime()) && next <= now;
+  }).length;
+  const withoutAny = active.filter((deal) => !snap.activityByDeal.get(deal.id)).length;
+  const stages = A
+    .funnelSnapshot(deals, snap.stages, filters.categoryId, snap.stageEnteredAt, now)
+    .map((stage) => ({
+      code: stage.code,
+      name: stage.name,
+      count: stage.count,
+      sum: stage.sum,
+      medianAge: stage.medianAge,
+    }));
+  const companies = A.groupSales(sales, (sale) => sale.companyId || "").slice(0, 7).map((row) => ({
+    companyId: row.key,
+    company: companyName(snap, row.key),
+    revenue: row.revenue,
+    count: row.count,
+    share: row.share,
+  }));
+
+  return {
+    ...emptyContext(filters),
+    screen: "07",
+    freshness: freshness(),
+    profile: {
+      managerId,
+      name: managerName(snap, managerId),
+      departmentIds: snap.userById.get(managerId)?.departmentIds ?? [],
+      found: Boolean(snap.userById.get(managerId)),
+    },
+    kpi: {
+      revenue: summary.revenue,
+      revenueDelta: A.comparePeriods(summary.revenue, prevSummary.revenue),
+      count: summary.count,
+      countDelta: A.comparePeriods(summary.count, prevSummary.count),
+      avg: summary.avg,
+      avgDelta: A.comparePeriods(summary.avg, prevSummary.avg),
+      winRate: closed ? (outcomes.success.length / closed) * 100 : null,
+      plan: {
+        revenue: A.planFact({ plan: revenuePlan, fact: summary.revenue, range: filters.range, now }),
+        count: A.planFact({ plan: countPlan, fact: summary.count, range: filters.range, now }),
+      },
+    },
+    dynamics: A.dynamics(sales, filters.range, "auto"),
+    active: {
+      count: active.length,
+      sum: active.reduce((sum, deal) => sum + (Number(deal.amount) || 0), 0),
+      stages,
+    },
+    attention: signals,
+    discipline: {
+      withNextPct: active.length ? (withNext / active.length) * 100 : null,
+      overduePct: active.length ? (overdue / active.length) * 100 : null,
+      withoutAnyActivity: withoutAny,
+    },
+    outcomes: {
+      success: outcomes.success.length,
+      fail: outcomes.fail.length,
+      successSum: outcomes.success.reduce((sum, deal) => sum + (Number(deal.amount) || 0), 0),
+      failSum: outcomes.fail.reduce((sum, deal) => sum + (Number(deal.amount) || 0), 0),
+    },
+    topCompanies: companies,
+    sales: A.sortDealsForList(sales).slice(0, 50).map((deal) => ({
+      ...dealCard(snap, deal, now),
+      saleDate: deal.saleDate.toISOString(),
+    })),
+    largest: A.sortDealsForList(sales).slice(0, 5).map((deal) => dealCard(snap, deal, now)),
+    previous: {
+      revenue: prevSummary.revenue,
+      count: prevSummary.count,
+      avg: prevSummary.avg,
+      winRate: prevClosed ? (prevOutcomes.success.length / prevClosed) * 100 : null,
+    },
+    activitiesAvailable: snap.quality.activitiesAvailable,
+    historyAvailable: snap.quality.historyAvailable,
+  };
+}
+
+async function screen08(snap, filters, now) {
+  const deals = filterDeals(snap, filters);
+  const stats = A.activityStats(snap.activities ?? [], deals, filters.range, {
+    managerOfDeal: (deal) => deal.assignedById,
+    now,
+    windowDays: snap.quality.activitiesWindowDays ?? 120,
+  });
+  return {
+    ...emptyContext(filters),
+    screen: "08",
+    freshness: freshness(),
+    ...stats,
+    managers: stats.managers.map((row) => ({
+      ...row,
+      manager: managerName(snap, row.managerId),
+    })),
+    activitiesAvailable: snap.quality.activitiesAvailable,
+    activitiesPartial: Boolean(snap.quality.activitiesPartial),
+  };
+}
+
+async function screen09(snap, filters, now) {
+  const deals = filterDeals(snap, filters);
+  const overview = A.controlOverview(deals, {
+    activityByDeal: snap.activityByDeal,
+    stageEnteredAt: snap.stageEnteredAt,
+    history: snap.history,
+    range: filters.range,
+    now,
+    activitiesAvailable: snap.quality.activitiesAvailable,
+    historyAvailable: snap.quality.historyAvailable,
+  });
+  return {
+    ...emptyContext(filters),
+    screen: "09",
+    freshness: freshness(),
+    ...overview,
+    byManager: overview.byManager.map((row) => ({
+      ...row,
+      manager: managerName(snap, row.managerId),
+    })),
+  };
+}
+
+async function screen10(snap, filters, now) {
+  const deals = filterDeals(snap, filters);
+  const report = A.lossBreakdown(deals, snap.history, filters.range, {
+    successEntryByDeal: snap.successEntryByDeal,
+    failEntryByDeal: snap.failEntryByDeal,
+    firstWorkEntry: snap.firstWorkEntry,
+    stages: snap.stages,
+    prevRange: { from: filters.range.prevFrom, to: filters.range.prevTo },
+    now,
+  });
+  return {
+    ...emptyContext(filters),
+    screen: "10",
+    freshness: freshness(),
+    ...report,
+    byManager: report.byManager.map((row) => ({
+      ...row,
+      manager: managerName(snap, row.managerId),
+    })),
+    byFunnel: report.byFunnel.map((row) => ({
+      ...row,
+      category: funnelName(snap, row.categoryId),
+    })),
+    topLost: report.topLost.map((deal) => dealCard(snap, deal, now)),
+    historyAvailable: snap.quality.historyAvailable,
+  };
+}
+
+async function screen11(snap, filters, now) {
+  const deals = filterDeals(snap, filters);
+  const report = A.forecastReport(deals, snap.stages, snap.history, {
+    categoryId: filters.categoryId,
+    now,
+  });
+  const plans = await planStore.list();
+  const revenuePlan = A.budgetFact(plans, {
+    metric: "REVENUE",
+    scopeType: "FUNNEL",
+    scopeId: filters.categoryId === null ? "ALL" : filters.categoryId,
+    range: filters.range,
+  });
+  return {
+    ...emptyContext(filters),
+    screen: "11",
+    freshness: freshness(),
+    forecast: report.forecast,
+    plan: A.planFact({ plan: revenuePlan, fact: report.forecast.weighted, range: filters.range, now }),
+    probabilities: report.probabilities,
+    byStage: report.byStage.map((row) => ({
+      ...row,
+      name: stageName(snap, row.code, filters.categoryId ?? undefined),
+    })),
+    byManager: report.byManager.map((row) => ({
+      ...row,
+      manager: managerName(snap, row.managerId),
+    })),
+    topDeals: report.topDeals.map((deal) => ({
+      ...dealCard(snap, deal, now),
+      probability: deal.probability,
+      weighted: deal.weighted,
+    })),
+    historyAvailable: snap.quality.historyAvailable,
+    probabilitySource: report.probabilities.some((row) => row.source === "history")
+      ? "history"
+      : "linear",
+  };
+}
+
+async function screen12(snap, filters, now) {
+  const deals = filterDeals(snap, filters);
+  const report = A.clientReport(deals, filters.range, {
+    successEntryByDeal: snap.successEntryByDeal,
+    companyById: snap.companyById,
+    now,
+  });
+  return {
+    ...emptyContext(filters),
+    screen: "12",
+    freshness: freshness(),
+    ...report,
+    companiesAvailable: snap.quality.companiesAvailable,
+  };
+}
+
+// ---- список сделок для drill-down -----------------------------------------
+function dealsPayload(snap, filters, body, now) {
+  const deals = filterDeals(snap, filters);
+  const mode = String(body.mode ?? "sales");
+  let rows = [];
+  let label = "";
+
+  if (mode === "sales") {
+    rows = A.salesInPeriod(deals, filters.range, snap.successEntryByDeal).map((deal) => ({
+      ...dealCard(snap, deal, now),
+      saleDate: deal.saleDate.toISOString(),
+    }));
+    label = "Успешные продажи периода";
+  } else if (mode === "stage") {
+    const stageId = String(body.stageId ?? "");
+    rows = deals.filter((d) => d.stageId === stageId).map((deal) => dealCard(snap, deal, now));
+    label = `Сделки на стадии «${stageName(snap, stageId, filters.categoryId ?? undefined)}»`;
+  } else if (mode === "attention") {
+    const signal = A.attentionSignals(deals, {
+      activityByDeal: snap.activityByDeal,
+      stageEnteredAt: snap.stageEnteredAt,
+      now,
+    }).find((s) => s.key === String(body.signal ?? ""));
+    const ids = new Set(signal?.dealIds ?? []);
+    rows = deals.filter((d) => ids.has(d.id)).map((deal) => dealCard(snap, deal, now));
+    label = signal?.title ?? "Требует внимания";
+  } else if (mode === "potential") {
+    rows = A.potentialDeals(deals, {
+      stages: snap.stages,
+      stageEnteredAt: snap.stageEnteredAt,
+      activityByDeal: snap.activityByDeal,
+      categoryId: filters.categoryId,
+      now,
+      limit: 200,
+    }).map((deal) => dealCard(snap, deal, now));
+    label = "Активные сделки, способные закрыть разрыв";
+  } else if (mode === "no-movement") {
+    const ids = new Set(
+      snap.history
+        .filter((row) => A.inRange(row.at, filters.range.from, filters.range.to))
+        .map((row) => row.ownerId),
+    );
+    rows = deals
+      .filter((deal) => deal.stageSemanticId === "P" && !ids.has(deal.id))
+      .map((deal) => dealCard(snap, deal, now));
+    label = "Активные сделки без движения за период";
+  } else if (mode === "ids") {
+    const ids = new Set((Array.isArray(body.ids) ? body.ids : []).slice(0, 500).map(Number));
+    rows = deals.filter((deal) => ids.has(deal.id)).map((deal) => dealCard(snap, deal, now));
+    label = "Сделки";
+  } else if (mode === "manager") {
+    const managerId = Number(body.managerId ?? 0);
+    rows = A.salesInPeriod(deals, filters.range, snap.successEntryByDeal)
+      .filter((deal) => deal.assignedById === managerId)
+      .map((deal) => ({ ...dealCard(snap, deal, now), saleDate: deal.saleDate.toISOString() }));
+    label = `Продажи: ${managerName(snap, managerId)}`;
+  } else if (mode === "cohort") {
+    const stageCode = String(body.stageCode ?? "");
+    const reached = Boolean(body.reached);
+    const dealsById = new Map(deals.map((deal) => [deal.id, deal]));
+    const funnels =
+      filters.categoryId === null
+        ? snap.funnels
+        : snap.funnels.filter((funnel) => funnel.id === filters.categoryId);
+    const ids = new Set();
+    for (const funnel of funnels) {
+      const result = A.conversionCohorts(snap.history, snap.stages, dealsById, filters.range, {
+        categoryId: funnel.id,
+      });
+      const point = result.points.find((row) => row.code === stageCode);
+      if (!point) continue;
+      const picked = reached
+        ? point.reachedIds
+        : point.dealIds.filter((id) => !point.reachedIds.includes(id));
+      for (const id of picked) ids.add(id);
+    }
+    rows = deals.filter((deal) => ids.has(deal.id)).map((deal) => dealCard(snap, deal, now));
+    label = `${reached ? "Дошли дальше" : "Не дошли"}: ${
+      stageName(snap, stageCode, filters.categoryId ?? undefined)
+    }`;
+  } else if (mode === "activity") {
+    const typeId = Number(body.typeId ?? 0);
+    const state = String(body.state ?? "completed");
+    const ids = new Set(
+      (snap.activities ?? [])
+        .filter((act) => {
+          if (typeId && Number(act.typeId) !== typeId) return false;
+          if (state === "completed") {
+            const when = new Date(act.endTime ?? act.createdAt ?? 0);
+            return (
+              act.completed &&
+              !Number.isNaN(when.getTime()) &&
+              A.inRange(when, filters.range.from, filters.range.to)
+            );
+          }
+          if (act.completed) return false;
+          if (!act.deadline) return false;
+          const deadline = new Date(act.deadline);
+          if (Number.isNaN(deadline.getTime())) return false;
+          return state === "overdue" ? deadline <= now : deadline > now;
+        })
+        .map((act) => act.ownerId),
+    );
+    rows = deals.filter((deal) => ids.has(deal.id)).map((deal) => dealCard(snap, deal, now));
+    label = `Дела: ${
+      state === "completed" ? "завершённые" : state === "overdue" ? "просроченные" : "запланированные"
+    }`;
+  } else if (mode === "losses") {
+    const outcomes = A.outcomesInPeriod(
+      deals,
+      filters.range,
+      snap.successEntryByDeal,
+      snap.failEntryByDeal,
+    );
+    const stageId = String(body.stageId ?? "");
+    const managerId = Number(body.managerId ?? 0) || null;
+    let lost = outcomes.fail;
+    if (managerId) lost = lost.filter((deal) => deal.assignedById === managerId);
+    if (stageId) {
+      const stageByKey = new Map(snap.stages.map((stage) => [`${stage.categoryId}:${stage.code}`, stage]));
+      lost = lost.filter((deal) => {
+        const failAt = new Date(deal.at ?? deal.closedAt ?? 0);
+        const dealHistory = snap.history
+          .filter(
+            (row) =>
+              row.ownerId === deal.id &&
+              new Date(row.at) <= failAt,
+          )
+          .sort((a, b) => new Date(a.at) - new Date(b.at));
+        const last = dealHistory[dealHistory.length - 1];
+        const stage = last
+          ? stageByKey.get(`${last.categoryId}:${last.stageId}`) ??
+            stageByKey.get(`${deal.categoryId}:${last.stageId}`) ??
+            snap.stages.find((row) => row.code === last.stageId)
+          : null;
+        return stage?.semantic === "P" && stage.code === stageId;
+      });
+    }
+    rows = lost.map((deal) => dealCard(snap, deal, now));
+    label = "Потерянные сделки";
+  } else if (mode === "client") {
+    const companyId = Number(body.companyId ?? 0);
+    rows = A.salesInPeriod(deals, filters.range, snap.successEntryByDeal)
+      .filter((deal) => deal.companyId === companyId)
+      .map((deal) => ({ ...dealCard(snap, deal, now), saleDate: deal.saleDate.toISOString() }));
+    label = `Клиент: ${companyName(snap, companyId)}`;
+  }
+
+  rows.sort((a, b) => (Number(b.amount) || 0) - (Number(a.amount) || 0));
+  return {
+    label,
+    total: rows.length,
+    sum: rows.reduce((sum, row) => sum + (Number(row.amount) || 0), 0),
+    rows: rows.slice(0, 300),
+    truncated: rows.length > 300,
+  };
+}
+
+// ---- HTTP ------------------------------------------------------------------
+const MIME_BY_EXT = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+};
+
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(body);
+}
+
+async function readJsonBody(req, limit = 128 * 1024) {
+  const type = String(req.headers["content-type"] ?? "");
+  if (!type.includes("application/json")) throw new PlanError("Ожидается application/json", 415);
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > limit) throw new PlanError("Слишком большой запрос", 413);
+    chunks.push(chunk);
+  }
+  if (!chunks.length) return {};
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new PlanError("Некорректный JSON", 400);
+  }
+}
+
+function snapshotOrWait(res) {
+  if (snapshot.data) return snapshot.data;
+  const kind = snapshot.error?.kind ?? (KEY && BASE ? "loading" : "no_key");
+  if (kind === "loading") {
+    sendJson(res, 202, {
+      error: "Данные ещё загружаются. Портал отвечает медленно — обычно это занимает до минуты.",
+      kind,
+      freshness: freshness(),
+    });
+    return null;
+  }
+  sendJson(res, 503, {
+    error: failureText(snapshot.error ?? { kind }),
+    kind,
+    code: snapshot.error?.code ?? null,
+    freshness: freshness(),
+  });
+  return null;
+}
+
+const server = http.createServer(async (req, res) => {
+  let url;
+  try {
+    url = new URL(req.url, "http://localhost");
+  } catch {
+    res.writeHead(400).end("Bad request");
+    return;
+  }
+
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "same-origin");
+  res.setHeader("Content-Security-Policy", CONTENT_SECURITY_POLICY);
+
+  try {
+    if (url.pathname === "/api/health") {
+      const identity = identityFrom(req);
+      const snapshotInfo = {
+        builtAt: snapshot.at ? new Date(snapshot.at).toISOString() : null,
+        building: snapshot.building,
+        deals: snapshot.data?.deals?.length ?? 0,
+        progress: snapshot.progress,
+      };
+      // Путь к .env, права ключа и ошибки портала — только администратору.
+      sendJson(
+        res,
+        200,
+        identity.isAdmin
+          ? {
+              keyPresent: Boolean(KEY),
+              keySource: KEY ? (KEY_FROM_ENVIRONMENT ? "environment" : ENV_FILE) : null,
+              keyCard: keyInfo,
+              baseUrlPresent: Boolean(BASE),
+              portalDomain: DOMAIN || null,
+              portalTimeoutMs: PORTAL_TIMEOUT_MS,
+              snapshot: {
+                ...snapshotInfo,
+                lastError: snapshot.error,
+                history: snapshot.data?.history?.length ?? 0,
+                lastDurationMs: snapshot.lastDurationMs,
+              },
+            }
+          : {
+              keyPresent: Boolean(KEY),
+              baseUrlPresent: Boolean(BASE),
+              portalDomain: DOMAIN || null,
+              snapshot: snapshotInfo,
+            },
+      );
+      return;
+    }
+
+    // Лёгкий маршрут для экрана загрузки: только шаги и состояние, без данных портала.
+    if (url.pathname === "/api/progress") {
+      const kind = snapshot.error?.kind ?? (KEY && BASE ? null : "no_key");
+      sendJson(res, 200, {
+        ok: true,
+        ready: Boolean(snapshot.data),
+        building: snapshot.building,
+        progress: snapshot.progress,
+        builtAt: snapshot.at ? new Date(snapshot.at).toISOString() : null,
+        refreshMs: REFRESH_MS,
+        warning: snapshot.error ? failureText(snapshot.error) : null,
+        kind,
+      });
+      return;
+    }
+
+    // Кто я и что мне разрешено — доступно ещё до готовности снимка.
+    if (url.pathname === "/api/me") {
+      const identity = identityFrom(req);
+      const snap = snapshot.data;
+      const scope = snap ? await scopeFor(snap, identity) : null;
+      const departments = snap
+        ? (identity.userId ? departmentIdsOf(snap, identity.userId) : [])
+            .map((id) => snap.departments.find((d) => String(d.id) === String(id)))
+            .filter(Boolean)
+            .map((d) => ({ id: d.id, name: d.name }))
+        : [];
+      sendJson(res, 200, {
+        user: {
+          id: identity.userId,
+          name: identity.name,
+          isAdmin: identity.isAdmin,
+          role: identity.role,
+          adminSource: identity.adminSource,
+          gateway: identity.gateway,
+        },
+        departments,
+        scope: scope
+          ? {
+              mode: scope.mode,
+              allowed: scope.allowed,
+              funnels: allowedFunnels(snap.funnels, scope),
+              reason: scope.reason,
+            }
+          : null,
+        snapshotReady: Boolean(snap),
+      });
+      return;
+    }
+
+    if (url.pathname === "/api/meta") {
+      const snap = snapshotOrWait(res);
+      if (!snap) return;
+      const identity = identityFrom(req);
+      const scope = await scopeFor(snap, identity);
+      const visibleFunnels = allowedFunnels(snap.funnels, scope);
+      sendJson(res, 200, {
+        freshness: freshness(),
+        me: {
+          id: identity.userId,
+          name: identity.name,
+          isAdmin: identity.isAdmin,
+          role: identity.role,
+          adminSource: identity.adminSource,
+          departments: (identity.userId ? departmentIdsOf(snap, identity.userId) : [])
+            .map((id) => snap.departments.find((d) => String(d.id) === String(id)))
+            .filter(Boolean)
+            .map((d) => ({ id: d.id, name: d.name })),
+        },
+        scope: { mode: scope.mode, allowed: scope.allowed, reason: scope.reason },
+        funnels: visibleFunnels,
+        stages: snap.stages,
+        managers: snap.users
+          .map((u) => ({ id: u.id, name: u.name }))
+          .sort((a, b) => a.name.localeCompare(b.name, "ru")),
+        departments: snap.departments.map((d) => ({ id: d.id, name: d.name })),
+        currency: snap.deals[0]?.currency ?? "RUB",
+        totals: {
+          deals: snap.deals.length,
+          active: snap.deals.filter((d) => d.stageSemanticId === "P").length,
+          users: snap.users.length,
+        },
+      });
+      return;
+    }
+
+    if (url.pathname === "/api/refresh" && req.method === "POST") {
+      // Ручное обновление не чаще раза в минуту: иначе кнопкой можно непрерывно
+      // нагружать портал, общий с рабочим пространством сотрудников.
+      const now = Date.now();
+      const throttled = now - lastForcedRefreshAt < 60_000;
+      if (!throttled) {
+        lastForcedRefreshAt = now;
+        void refresh();
+      }
+      sendJson(res, 202, { ok: true, throttled, freshness: freshness() });
+      return;
+    }
+
+    if (url.pathname.startsWith("/api/screen/")) {
+      const snap = snapshotOrWait(res);
+      if (!snap) return;
+      const identity = identityFrom(req);
+      const scope = await scopeFor(snap, identity);
+      if (scope.mode === "NONE") {
+        sendJson(res, 403, { ...noAccessBody(scope), scope: { mode: scope.mode } });
+        return;
+      }
+      const filters = parseFilters(url.searchParams, snap, scope);
+      const requested = filters.categoryId;
+      if (requested !== null && scope.mode !== "ADMIN" && !scope.allowed.map(Number).includes(Number(requested))) {
+        sendJson(res, 403, { ...noAccessBody(scope), scope: { mode: scope.mode } });
+        return;
+      }
+      const now = new Date();
+      const screen = url.pathname.split("/").pop();
+      const builder = {
+        "01": screen01,
+        "02": screen02,
+        "03": screen03,
+        "04": screen04,
+        "05": screen05,
+        "06": screen06,
+        "07": screen07,
+        "08": screen08,
+        "09": screen09,
+        "10": screen10,
+        "11": screen11,
+        "12": screen12,
+      }[screen];
+      if (!builder) {
+        sendJson(res, 404, { error: "Экран пока не реализован" });
+        return;
+      }
+      sendJson(res, 200, await builder(snap, filters, now));
+      return;
+    }
+
+    if (url.pathname === "/api/deals" && req.method === "POST") {
+      const snap = snapshotOrWait(res);
+      if (!snap) return;
+      const body = await readJsonBody(req);
+      const identity = identityFrom(req);
+      const scope = await scopeFor(snap, identity);
+      if (scope.mode === "NONE") {
+        sendJson(res, 403, noAccessBody(scope));
+        return;
+      }
+      const allowedSet = scope.mode === "ADMIN" ? null : new Set(scope.allowed.map(Number));
+      const managerId = body.managerId ? Number(body.managerId) : null;
+      const departmentId = body.departmentId || null;
+      const filters = {
+        range: A.periodRange(body.preset || "month", new Date(), body.from, body.to),
+        categoryId:
+          body.categoryId === undefined || body.categoryId === null || body.categoryId === "auto"
+            ? defaultCategoryId(snap, allowedSet, {
+                managerId,
+                departmentUserIds: departmentUserIds(snap, departmentId),
+              })
+            : body.categoryId === "all"
+              ? null
+              : Number(body.categoryId),
+        managerId,
+        departmentId,
+        allowedCategories: allowedSet,
+      };
+      if (
+        filters.categoryId !== null &&
+        allowedSet &&
+        !allowedSet.has(Number(filters.categoryId))
+      ) {
+        sendJson(res, 403, noAccessBody(scope));
+        return;
+      }
+      sendJson(res, 200, dealsPayload(snap, filters, body, new Date()));
+      return;
+    }
+
+    // ---- менеджер настроек: только ADMIN платформы -------------------------
+    if (url.pathname === "/api/settings" && (req.method === "GET" || req.method === "PUT")) {
+      const identity = identityFrom(req);
+      if (!identity.isAdmin) {
+        sendJson(res, 403, {
+          error: "Режим доступен только администратору",
+          kind: "admin_only",
+        });
+        return;
+      }
+      const snap = snapshotOrWait(res);
+      if (!snap) return;
+      if (req.method === "GET") {
+        const state = await settingsStore.state();
+        sendJson(res, 200, {
+          version: state.version,
+          updatedAt: state.updatedAt,
+          updatedBy: state.updatedBy,
+          bindings: state.bindings,
+          log: await settingsStore.log(20),
+          limits: { bindings: MAX_BINDINGS },
+          funnels: snap.funnels,
+          departments: snap.departments.map((d) => ({ id: d.id, name: d.name, users: d.userIds.length })),
+          users: snap.users
+            .map((u) => ({ id: u.id, name: u.name, departmentIds: u.departmentIds }))
+            .sort((a, b) => a.name.localeCompare(b.name, "ru")),
+        });
+        return;
+      }
+      const body = await readJsonBody(req);
+      const funnelIds = new Set(snap.funnels.map((f) => Number(f.id)));
+      try {
+        const saved = await settingsStore.replace(body.bindings, {
+          funnelIds,
+          updatedBy: identity.name || identity.userId || "unknown",
+          expectedVersion: body.version ?? null,
+        });
+        sendJson(res, 200, { bindings: saved.bindings, version: saved.version });
+      } catch (error) {
+        if (error instanceof SettingsConflict) {
+          sendJson(res, 409, {
+            error: "Настройки уже изменил другой администратор. Перезагрузите их и повторите.",
+            kind: "stale_settings",
+            version: error.current.version,
+            updatedAt: error.current.updatedAt,
+            updatedBy: error.current.updatedBy,
+          });
+          return;
+        }
+        if (error instanceof AccessError) {
+          sendJson(res, error.status || 409, { error: error.message, kind: "invalid_bindings" });
+          return;
+        }
+        throw error;
+      }
+      return;
+    }
+
+    // Проверка эффекта: что именно увидит выбранный сотрудник с текущими привязками.
+    if (url.pathname === "/api/settings/preview" && req.method === "GET") {
+      const identity = identityFrom(req);
+      if (!identity.isAdmin) {
+        sendJson(res, 403, { error: "Режим доступен только администратору", kind: "admin_only" });
+        return;
+      }
+      const snap = snapshotOrWait(res);
+      if (!snap) return;
+      const userId = Number(url.searchParams.get("userId"));
+      if (!Number.isFinite(userId) || userId <= 0) {
+        sendJson(res, 400, { error: "Укажите сотрудника", kind: "bad_user" });
+        return;
+      }
+      const user = snap.users.find((u) => Number(u.id) === userId);
+      if (!user) {
+        sendJson(res, 404, { error: "Сотрудник не найден", kind: "user_not_found" });
+        return;
+      }
+      const departmentIds = (user.departmentIds ?? []).map(Number);
+      const bindings = await settingsStore.list();
+      const scope = resolveScope(bindings, { userId, departmentIds, isAdmin: false }, snap.funnels);
+      const personal = bindings.filter(
+        (b) => b.targetType === "USER" && Number(b.targetId) === userId,
+      );
+      const departmentBindings = bindings.filter(
+        (b) => b.targetType === "DEPARTMENT" && departmentIds.includes(Number(b.targetId)),
+      );
+      const personalFunnels = new Set(personal.map((b) => Number(b.categoryId)));
+      sendJson(res, 200, {
+        user: {
+          id: user.id,
+          name: user.name,
+          departments: snap.departments
+            .filter((d) => departmentIds.includes(Number(d.id)))
+            .map((d) => d.name),
+        },
+        mode: scope.mode,
+        reason: scope.reason ?? null,
+        funnels: allowedFunnels(snap.funnels, scope).map((f) => ({ id: f.id, name: f.name })),
+        personal: personal.map((b) => Number(b.categoryId)),
+        department: departmentBindings.map((b) => Number(b.categoryId)),
+        // Воронки, где личная привязка перекрывает привязку отдела.
+        overlap: departmentBindings
+          .map((b) => Number(b.categoryId))
+          .filter((id) => personalFunnels.has(id)),
+      });
+      return;
+    }
+
+    if (url.pathname === "/api/plans" && req.method === "GET") {
+      const identity = identityFrom(req);
+      const plans = await planStore.list();
+      if (identity.isAdmin) {
+        sendJson(res, 200, { plans });
+        return;
+      }
+      const snap = snapshotOrWait(res);
+      if (!snap) return;
+      const scope = await scopeFor(snap, identity);
+      sendJson(res, 200, { plans: plans.filter((plan) => planVisibleInScope(plan, scope)) });
+      return;
+    }
+    if (url.pathname === "/api/plans" && req.method === "POST") {
+      const body = await readJsonBody(req);
+      const identity = identityFrom(req);
+      const scopeType = String(body.scopeType ?? "FUNNEL").toUpperCase();
+      if (!identity.isAdmin) {
+        // Планы по менеджерам и отделам — управленческие: их создаёт только администратор.
+        if (scopeType !== "FUNNEL") {
+          sendJson(res, 403, {
+            error: "Создавать планы по менеджерам и отделам может только администратор",
+            kind: "admin_only",
+          });
+          return;
+        }
+        const snap = snapshotOrWait(res);
+        if (!snap) return;
+        const scope = await scopeFor(snap, identity);
+        const check = checkCategoryAccess(
+          body.scopeId === "ALL" ? null : Number(body.scopeId),
+          scope,
+        );
+        if (!check.ok) {
+          sendJson(res, 403, noAccessBody(scope));
+          return;
+        }
+      }
+      sendJson(res, 201, { plan: await planStore.create(body) });
+      return;
+    }
+
+    const planMatch = /^\/api\/plans\/(\d+)(\/copy)?$/.exec(url.pathname);
+    if (planMatch) {
+      // Изменение и удаление планов — управленческая операция: проверяем роль
+      // на сервере, а не только скрываем кнопки в интерфейсе.
+      const identity = identityFrom(req);
+      if (!identity.isAdmin) {
+        sendJson(res, 403, { error: "Изменять планы может администратор", kind: "admin_only" });
+        return;
+      }
+      const id = Number(planMatch[1]);
+      if (planMatch[2] && req.method === "POST") {
+        const body = await readJsonBody(req);
+        sendJson(res, 201, { plan: await planStore.copy(id, body) });
+        return;
+      }
+      if (req.method === "PATCH") {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, { plan: await planStore.update(id, body) });
+        return;
+      }
+      if (req.method === "DELETE") {
+        await planStore.remove(id);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+    }
+
+    if (url.pathname.startsWith("/api/")) {
+      sendJson(res, 404, { error: "Неизвестный маршрут" });
+      return;
+    }
+
+    // статика — только из public/
+    let rel;
+    try {
+      rel = url.pathname === "/" ? "index.html" : decodeURIComponent(url.pathname.slice(1));
+    } catch {
+      res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" }).end("Bad request");
+      return;
+    }
+    const isDotfile = rel.split("/").some((seg) => seg.startsWith("."));
+    const filePath = path.resolve(PUBLIC_DIR, rel);
+    const insidePublic = filePath === PUBLIC_DIR || filePath.startsWith(PUBLIC_DIR + path.sep);
+    if (isDotfile || !insidePublic) {
+      res.writeHead(403).end("Forbidden");
+      return;
+    }
+    try {
+      const file = await readFile(filePath);
+      const type = MIME_BY_EXT[path.extname(filePath).toLowerCase()] || "application/octet-stream";
+      res.writeHead(200, { "Content-Type": type, "Cache-Control": "no-cache" });
+      res.end(file);
+    } catch {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" }).end("Страница не найдена");
+    }
+  } catch (err) {
+    if (err instanceof PlanError) {
+      sendJson(res, err.status ?? 400, { error: err.message });
+      return;
+    }
+    if (err instanceof PortalError) {
+      sendJson(res, 502, { error: failureText(err), kind: err.kind, code: err.code });
+      return;
+    }
+    console.error("[server] unhandled error", err);
+    sendJson(res, 500, { error: "Внутренняя ошибка сервера" });
+  }
+});
+
+server.listen(PORT, () => console.log(`[pult] listening on ${PORT}`));
+void probeKey();
+void refresh();
+setInterval(() => void refresh(), REFRESH_MS).unref();

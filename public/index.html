@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Пульт РОПа</title>
+    <link rel="icon" href="/_gw/icon" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app">
+      <aside class="rail">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span class="brand-text">ПУЛЬТ<em>РОПа</em></span>
+        </div>
+        <nav class="nav" id="nav" aria-label="Экраны пульта"></nav>
+        <div class="rail-foot">
+          <div class="rail-portal" id="portalLine">Bitrix24</div>
+          <div class="rail-hint">Данные портала, не выгрузка</div>
+        </div>
+      </aside>
+
+      <main class="main">
+        <header class="topbar">
+          <div class="screen-head">
+            <div class="screen-num" id="screenNum">01</div>
+            <div>
+              <h1 id="screenTitle">Главная</h1>
+              <p class="screen-sub" id="screenSub">Что происходит с отделом прямо сейчас</p>
+              <div class="account-chip" id="accountChip" hidden></div>
+            </div>
+          </div>
+
+          <div class="filters" id="filters">
+            <label class="field">
+              <span>Период</span>
+              <button class="period-btn" id="periodBtn" type="button"
+                      aria-haspopup="dialog" aria-expanded="false" aria-controls="periodPop">
+                <span id="periodBtnLabel">Прошлый месяц</span>
+              </button>
+              <em class="field-hint" id="periodHint">01.11—30.11 · 30 дн.</em>
+              <div class="period-pop" id="periodPop" role="dialog" aria-label="Выбор периода" hidden>
+                <div class="period-chips" id="periodChips"></div>
+                <div class="period-cal">
+                  <div class="period-cal-head">
+                    <button type="button" class="period-nav" data-cal-prev aria-label="Предыдущий месяц">‹</button>
+                    <strong id="calTitle"></strong>
+                    <button type="button" class="period-nav" data-cal-next aria-label="Следующий месяц">›</button>
+                  </div>
+                  <div class="period-cal-weekdays" id="calWeekdays"></div>
+                  <div class="period-cal-grid" id="calGrid"></div>
+                </div>
+                <div class="period-foot">
+                  <span class="period-foot-text" id="periodFootText"></span>
+                  <div class="period-actions">
+                    <button type="button" class="btn-ghost" data-period-reset>Сбросить</button>
+                    <button type="button" class="btn-primary" data-period-apply>Применить</button>
+                  </div>
+                </div>
+                <div class="period-note" id="periodNote"></div>
+              </div>
+            </label>
+            <label class="field">
+              <span>Воронка</span>
+              <select id="fFunnel"></select>
+            </label>
+            <label class="field">
+              <span>Отдел</span>
+              <select id="fDept"></select>
+            </label>
+            <label class="field">
+              <span>Менеджер</span>
+              <select id="fManager"></select>
+            </label>
+            <button class="btn-ghost" id="fRefresh" type="button">Обновить</button>
+            <button class="btn-ghost" id="fSettings" type="button" title="Менеджер настроек: какие воронки видит отдел или сотрудник">Настройки</button>
+            <a class="btn-ghost btn-link" id="fOpenTab" href="/" target="_blank" rel="noopener"
+               title="Открыть Пульт в отдельной вкладке браузера по прямой ссылке">В новой вкладке ↗</a>
+            <div class="freshness" id="freshChip" data-building="false">нет снимка</div>
+            <div class="snap-ticker" id="snapTicker" data-mode="idle" aria-live="off"></div>
+          </div>
+        </header>
+
+        <div class="state-line" id="stateLine" hidden></div>
+        <div class="state-line state-line--session" id="sessionLine" hidden>
+          <span id="sessionText">Сессия истекла: платформа больше не пропускает запросы, данные не обновляются.</span>
+          <a class="btn-ghost" href="/" id="sessionRelogin">Войти снова</a>
+        </div>
+        <section class="view" id="view" aria-live="polite"></section>
+      </main>
+    </div>
+
+    <div class="drawer" id="drawer" hidden>
+      <div class="drawer-backdrop" data-close-drawer></div>
+      <aside class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+        <header class="drawer-head">
+          <div>
+            <div class="drawer-kicker" id="drawerKicker">Drill-down</div>
+            <h2 id="drawerTitle">Сделки</h2>
+            <div class="drawer-sum" id="drawerSum"></div>
+          </div>
+          <button class="btn-icon" type="button" data-close-drawer aria-label="Закрыть">✕</button>
+        </header>
+        <div class="drawer-body" id="drawerBody"></div>
+      </aside>
+    </div>
+
+    <div id="modalRoot"></div>
+
+    <script src="/embed.js" defer></script>
+    <script src="/app.js" type="module"></script>
+  </body>
+</html>

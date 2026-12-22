@@ -1,0 +1,15 @@
+.env
+data/
+node_modules/
+*.log
+audit/
+.opencode/
+.cache/
+
+# Посторонние файлы в рабочей папке (не относятся к приложению)
+*.mp3
+*.xlsx
+*.py
+/api.txt
+/op.txt
+/batch_*.json
