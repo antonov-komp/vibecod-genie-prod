@@ -47,12 +47,14 @@
 | [15-runbook.md](15-runbook.md) | Симптом → причина → действие: доступ, ключ, портал, снимок, планы |
 | [16-test-assignment.md](16-test-assignment.md) | Материалы тестового задания: ссылка, сценарии, скоупы, ограничения, инструкция проверяющему |
 | [17-how-it-works.md](17-how-it-works.md) | Как устроено приложение и какую компетенцию подтверждает каждое решение |
+| [18-competence-submission.md](18-competence-submission.md) | Комплект материалов для проверяющего |
+| [19-verification-report.md](19-verification-report.md) | Фактический результат технической проверки и оставшиеся шаги |
 
 ## Быстрый старт
 
 ```bash
 npm start        # node server.js, порт process.env.PORT || 3000
-npm test         # node --test test/analytics|access|screens|portal|snapshot.test.js
+npm test         # все 8 файлов тестов, перечисленные в package.json
 ```
 
 Ключ портала и адрес прокси приходят из окружения приложения
@@ -61,7 +63,7 @@ npm test         # node --test test/analytics|access|screens|portal|snapshot.tes
 
 ## Статус на момент написания
 
-- 84 теста проходят (`analytics` + `access` + `screens` + `portal` + `snapshot` + `calendar` + `imports`).
+- 89 тестов проходят (`analytics` + `access` + `screens` + `portal` + `snapshot` + `calendar` + `imports` + `settings`). Результат за 22.12.2026: [отчёт](19-verification-report.md).
 - Снимок собирается в фоне, посетитель никогда не ждёт портал.
 - Права: администратор видит все воронки, остальным воронки назначаются
   в менеджере настроек (отдел или лично сотрудник).

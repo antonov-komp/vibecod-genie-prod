@@ -16,7 +16,7 @@
 
 ```bash
 npm start        # node server.js, порт process.env.PORT || 3000
-npm test         # node --test (84 теста, портал и сеть не нужны)
+npm test         # node --test (89 тестов, портал и сеть не нужны)
 ```
 
 Ключ и адрес прокси приходят из окружения (`BITRIX_API_KEY`,
@@ -33,6 +33,15 @@ public/          index.html, app.js, styles.css
 test/            analytics, access, screens, portal, snapshot
 docs/            документация: архитектура, API, экраны, данные, runbook
 ```
+
+## Материалы для проверки компетенции
+
+- [Заявка на компетенцию «Вайбкод-разработка»](docs/18-competence-submission.md): назначение, права, ограничения и инструкция.
+- [Отчёт о технической проверке от 22.12.2026](docs/19-verification-report.md): результаты тестов, Git, архив, предварительная проверка секретов и оставшиеся шаги.
+- [Исходники и история Git](https://github.com/antonov-komp/vibecod-genie-prod). Первоначальный снимок — коммит `27d2460`.
+
+Для Windows PowerShell, если `npm.ps1` запрещён политикой выполнения, используйте
+`npm.cmd test`. Ключ доступа для запуска тестов не нужен.
 
 ## Документация
 
