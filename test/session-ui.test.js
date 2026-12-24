@@ -15,7 +15,7 @@ function harness(fetch) {
   };
   const context=vm.createContext({...calendar,fetch, Response, Intl, Date, clearInterval, setInterval, setTimeout,
     window:{addEventListener(){}},document:{querySelector:sel=>get(sel.slice(1)),getElementById:get}});
-  vm.runInContext(source+"\nObject.assign(globalThis,{state,api,markSessionLost});",context);
+  vm.runInContext(source+"\nObject.assign(globalThis,{state,api,markSessionLost,qualityNotice,renderAggregatePending,fmtAggregateMoney,fmtNum});",context);
   context.state.data={secret:"SECRET"};
   context.state.meta={secret:"SECRET"};
   context.state.me={secret:"SECRET"};
@@ -52,4 +52,15 @@ test("клиент не очищает CRM из-за локального admin_
   await context.api("/progress");
   assert.equal(context.state.data,null);
   assert.equal(context.state.sessionLost,true);
+});
+
+test("экран не выдаёт неполный агрегат за ноль; валюты и ожидание детализации обозначены", () => {
+  const {context}=harness(()=>Promise.resolve(reply(200,{})));
+  const data={screen:"01",aggregateQuality:{complete:false},freshness:{quality:{detailsPending:true}},
+    kpi:{salesCount:null,revenue:null},active:{count:null,sum:null},funnel:[],moneyByCurrency:{won:{BYN:5,USD:10}}};
+  assert.equal(context.fmtNum(null),"н/д");
+  assert.match(context.qualityNotice(data),/усечена/);
+  assert.match(context.qualityNotice(data),/Детализация ещё собирается/);
+  assert.match(context.renderAggregatePending(data),/н\/д/);
+  assert.match(context.renderAggregatePending(data),/BYN.*USD/);
 });

@@ -77,15 +77,18 @@ const nf = new Intl.NumberFormat("ru-RU");
 const nf1 = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 });
 
 function fmtNum(value) {
+  if (value == null || !Number.isFinite(Number(value))) return "н/д";
   return nf.format(Math.round(Number(value) || 0));
 }
 
 function fmtMoneyFull(value, currency = "RUB") {
+  if (value == null || !Number.isFinite(Number(value))) return "н/д";
   const suffix = currency === "RUB" ? " ₽" : ` ${currency}`;
   return `${nf.format(Math.round(Number(value) || 0))}${suffix}`;
 }
 
 function fmtMoney(value, currency = "RUB") {
+  if (value == null || !Number.isFinite(Number(value))) return "н/д";
   const v = Number(value) || 0;
   const abs = Math.abs(v);
   const suffix = currency === "RUB" ? "₽" : currency;
@@ -93,6 +96,12 @@ function fmtMoney(value, currency = "RUB") {
   if (abs >= 1e6) return `${nf1.format(v / 1e6)} млн ${suffix}`;
   if (abs >= 1e4) return `${nf.format(Math.round(v / 1e3))} тыс. ${suffix}`;
   return `${nf.format(Math.round(v))} ${suffix}`;
+}
+
+function fmtAggregateMoney(value, currencies = {}, fallback = "RUB") {
+  const codes = Object.keys(currencies);
+  if (codes.length > 1) return codes.map(code => esc(fmtMoney(currencies[code], code))).join(" · ");
+  return esc(fmtMoney(value, codes[0] || fallback));
 }
 
 function fmtPct(value, digits = 1) {
@@ -358,7 +367,8 @@ async function loadScreen({ silent = false } = {}) {
   if (res.status === 202) {
     showState(json?.error || "Данные ещё собираются с портала. Это занимает до минуты.", "info");
     state.lastProgress = json?.freshness?.progress ?? state.lastProgress;
-    if (!state.data) await pollProgress();
+    state.data = null;
+    await pollProgress();
     return;
   }
   if (!res.ok) {
@@ -575,13 +585,13 @@ function tickerFacts() {
   const currency = meta?.currency ?? "RUB";
   const facts = [];
   const revenue = data?.kpi?.revenue;
-  if (Number.isFinite(revenue)) facts.push(`выручка периода ${fmtMoney(revenue, currency)}`);
+  if (Number.isFinite(revenue)) facts.push(`выручка периода ${fmtMoney(revenue, data?.aggregateCurrency?.won ?? currency)}`);
   const sales = data?.kpi?.salesCount ?? data?.kpi?.count;
   if (Number.isFinite(sales)) facts.push(`продаж ${fmtNum(sales)}`);
   const activeCount = data?.active?.count ?? data?.totals?.activeCount;
   const activeSum = data?.active?.sum ?? data?.totals?.activeSum;
   if (Number.isFinite(activeCount)) {
-    facts.push(`в работе ${fmtNum(activeCount)} сделок на ${fmtMoney(activeSum ?? 0, currency)}`);
+    facts.push(`в работе ${fmtNum(activeCount)} сделок${activeSum == null ? "" : " на " + fmtMoney(activeSum, data?.aggregateCurrency?.active ?? currency)}`);
   }
   const signal = data?.attention?.find((item) => item.count > 0);
   if (signal) facts.push(`${signal.title.toLowerCase()}: ${fmtNum(signal.count)}`);
@@ -660,7 +670,7 @@ async function syncTick() {
     building: json.building,
     progress: json.progress,
   });
-  if (json.builtAt && json.builtAt !== state.lastBuiltAt) {
+  if (json.builtAt && (json.builtAt !== state.lastBuiltAt || Boolean(json.ready) !== Boolean(state.data?.freshness?.detailReady))) {
     await loadScreen({ silent: true });
   }
 }
@@ -735,7 +745,7 @@ async function pollProgress() {
     if (json.progress) state.lastProgress = json.progress;
     updateChip({ builtAt: json.builtAt, ageMs: json.builtAt ? Date.now() - new Date(json.builtAt).getTime() : null, building: json.building });
 
-    if (json.ready) {
+    if (json.ready || (json.referenceReady && ["01","04"].includes(state.screen))) {
       stopPolling();
       setFiltersLocked(false);
       if (await loadMeta()) {
@@ -857,7 +867,8 @@ function barRow(label, value, max, right) {
 function screen01(data) {
   const currency = state.meta?.currency ?? "RUB";
   const plan = data.kpi.plan;
-  const funnelMax = Math.max(...data.funnel.map((f) => f.sum), 1);
+  const funnelUsesCount = data.active.sum == null;
+  const funnelMax = Math.max(...data.funnel.map(f => (funnelUsesCount ? f.count : f.sum) ?? 0), 1);
   const planCard = plan?.hasPlan
     ? `<div class="kpi accent">
          <div class="kpi-label">План периода</div>
@@ -875,7 +886,7 @@ function screen01(data) {
     <div class="kpi-row">
       <div class="kpi">
         <div class="kpi-label">Выручка</div>
-        <div class="kpi-value">${fmtMoney(data.kpi.revenue, currency)}</div>
+        <div class="kpi-value">${fmtAggregateMoney(data.kpi.revenue, data.moneyByCurrency?.won, currency)}</div>
         <div class="kpi-foot">${deltaChip(data.kpi.revenueDelta)}<span>к прошлому периоду</span></div>
       </div>
       <div class="kpi">
@@ -885,7 +896,7 @@ function screen01(data) {
       </div>
       <div class="kpi">
         <div class="kpi-label">Средний чек</div>
-        <div class="kpi-value">${fmtMoney(data.kpi.avgCheck, currency)}</div>
+        <div class="kpi-value">${fmtMoney(data.kpi.avgCheck, data.aggregateCurrency?.won ?? currency)}</div>
         <div class="kpi-foot">${deltaChip(data.kpi.avgDelta)}<span>к прошлому периоду</span></div>
       </div>
       <div class="kpi">
@@ -918,14 +929,14 @@ function screen01(data) {
       <div class="panel">
         <div class="panel-head">
           <h2 class="panel-title">Динамика выручки</h2>
-          <span class="panel-note">продажи по дате входа в успех</span>
+          <span class="panel-note">детализация по дате входа в успех</span>
         </div>
         <div class="chart-wrap">${areaChart(data.dynamics, "revenue", { currency })}</div>
       </div>
       <div class="panel">
         <div class="panel-head">
           <h2 class="panel-title">Активная воронка</h2>
-          <span class="panel-note">${fmtNum(data.active.count)} сделок · ${fmtMoney(data.active.sum, currency)}</span>
+          <span class="panel-note">${fmtNum(data.active.count)} сделок · ${fmtAggregateMoney(data.active.sum, data.moneyByCurrency?.active, currency)}</span>
         </div>
         <div class="funnel-list">
           ${
@@ -934,9 +945,9 @@ function screen01(data) {
                   .map((f) =>
                     barRow(
                       f.name,
-                      f.sum,
+                      (funnelUsesCount ? f.count : f.sum) ?? 0,
                       funnelMax,
-                      `${fmtNum(f.count)} · ${fmtMoney(f.sum, currency)} · ${fmtDays(f.medianAge)}`,
+                      `${fmtNum(f.count)} · ${fmtAggregateMoney(f.sum, f.currencies, currency)} · ${fmtDays(f.medianAge)}`,
                     ),
                   )
                   .join("")
@@ -1028,6 +1039,7 @@ function statusText(status) {
   return (
     {
       "no-plan": "план не задан",
+      unavailable: "факт недоступен",
       done: "выполнен",
       ahead: "опережаем",
       "on-track": "идём по темпу",
@@ -1340,11 +1352,11 @@ function screen04(data) {
   return `
     <div class="kpi-row">
       <div class="kpi"><div class="kpi-label">Активных сделок</div><div class="kpi-value">${fmtNum(data.totals.activeCount)}</div>
-        <div class="kpi-foot"><span>${fmtMoney(data.totals.activeSum, currency)}</span></div></div>
+        <div class="kpi-foot"><span>${fmtAggregateMoney(data.totals.activeSum, data.moneyByCurrency?.active, currency)}</span></div></div>
       <div class="kpi"><div class="kpi-label">Успех за период</div><div class="kpi-value">${fmtNum(data.totals.success)}</div>
-        <div class="kpi-foot"><span>${fmtMoney(data.totals.successSum, currency)} · ранее ${fmtNum(data.totals.prevSuccess)}</span></div></div>
+        <div class="kpi-foot"><span>${fmtAggregateMoney(data.totals.successSum, data.moneyByCurrency?.won, currency)} · ранее ${fmtNum(data.totals.prevSuccess)}</span></div></div>
       <div class="kpi"><div class="kpi-label">Отказ за период</div><div class="kpi-value">${fmtNum(data.totals.fail)}</div>
-        <div class="kpi-foot"><span>${fmtMoney(data.totals.failSum, currency)} · ранее ${fmtNum(data.totals.prevFail)}</span></div></div>
+        <div class="kpi-foot"><span>${fmtAggregateMoney(data.totals.failSum, data.moneyByCurrency?.fail, currency)} · ранее ${fmtNum(data.totals.prevFail)}</span></div></div>
       <div class="kpi"><div class="kpi-label">Без движения</div><div class="kpi-value">${fmtNum(data.noMovement.count)}</div>
         <div class="kpi-foot"><span>${fmtMoney(data.noMovement.sum, currency)}</span></div></div>
       <div class="kpi"><div class="kpi-label">Цикл до успеха</div><div class="kpi-value">${fmtDays(data.cycle.success.median)}</div>
@@ -1354,7 +1366,7 @@ function screen04(data) {
     ${
       data.historyAvailable
         ? ""
-        : `<div class="panel"><div class="muted-note">История стадий недоступна: движение и возраст считаются по датам изменения сделок. Показатели входа, выхода и возвратов будут нулевыми до появления истории.</div></div>`
+        : `<div class="panel"><div class="muted-note">История стадий неполна или недоступна. Движение, возраст и цикл по детализации не являются полными показателями.</div></div>`
     }
 
     <div class="panel">
@@ -1368,14 +1380,14 @@ function screen04(data) {
             (s) => `<div class="stage-card" data-stage="${esc(s.code)}">
               <div class="stage-order">ЭТАП ${String(s.sort).padStart(2, "0")}</div>
               <div class="stage-name">${esc(s.name)}</div>
-              <div class="stage-big"><b>${fmtNum(s.count)}</b><span>${fmtMoney(s.sum, currency)}</span></div>
+              <div class="stage-big"><b>${fmtNum(s.count)}</b><span>${fmtAggregateMoney(s.sum, s.currencies, currency)}</span></div>
               <div class="stage-grid">
                 <span>средний возраст</span><b>${fmtDays(s.avgAge)}</b>
                 <span>медиана</span><b>${fmtDays(s.medianAge)}</b>
-                <span>входов</span><b>${fmtNum(s.movement?.entries ?? 0)}</b>
-                <span>вперёд</span><b>${fmtNum(s.movement?.forward ?? 0)}</b>
-                <span>возвратов</span><b class="${(s.movement?.backward ?? 0) > 0 ? "neg" : ""}">${fmtNum(s.movement?.backward ?? 0)}</b>
-                <span>в успех / отказ</span><b>${fmtNum(s.movement?.toSuccess ?? 0)} / ${fmtNum(s.movement?.toFail ?? 0)}</b>
+                <span>входов</span><b>${fmtNum(data.historyAvailable ? s.movement?.entries ?? 0 : null)}</b>
+                <span>вперёд</span><b>${fmtNum(data.historyAvailable ? s.movement?.forward ?? 0 : null)}</b>
+                <span>возвратов</span><b class="${(s.movement?.backward ?? 0) > 0 ? "neg" : ""}">${fmtNum(data.historyAvailable ? s.movement?.backward ?? 0 : null)}</b>
+                <span>в успех / отказ</span><b>${fmtNum(data.historyAvailable ? s.movement?.toSuccess ?? 0 : null)} / ${fmtNum(data.historyAvailable ? s.movement?.toFail ?? 0 : null)}</b>
                 <span>время на стадии</span><b>${fmtDays(s.movement?.medianDuration)}</b>
               </div>
             </div>`,
@@ -1393,14 +1405,14 @@ function screen04(data) {
             <tr>
               <td class="strong">Успех</td>
               <td class="num">${fmtNum(data.totals.success)}</td>
-              <td class="num">${fmtMoney(data.totals.successSum, currency)}</td>
+              <td class="num">${fmtAggregateMoney(data.totals.successSum, data.moneyByCurrency?.won, currency)}</td>
               <td class="num">${fmtDays(data.cycle.success.median)}</td>
               <td class="num dim">${fmtNum(data.startedInPeriod.success)}</td>
             </tr>
             <tr>
               <td class="strong">Отказ</td>
               <td class="num">${fmtNum(data.totals.fail)}</td>
-              <td class="num">${fmtMoney(data.totals.failSum, currency)}</td>
+              <td class="num">${fmtAggregateMoney(data.totals.failSum, data.moneyByCurrency?.fail, currency)}</td>
               <td class="num">${fmtDays(data.cycle.fail.median)}</td>
               <td class="num dim">${fmtNum(data.startedInPeriod.fail)}</td>
             </tr>
@@ -2051,6 +2063,42 @@ function screen12(data) {
 }
 
 // ---------- рендер ----------
+function renderAggregatePending(data) {
+  const won = data.screen === "01" ? data.kpi.salesCount : data.totals.success;
+  const revenue = data.screen === "01" ? data.kpi.revenue : data.totals.successSum;
+  const count = data.screen === "01" ? data.active.count : data.totals.activeCount;
+  const activeSum = data.screen === "01" ? data.active.sum : data.totals.activeSum;
+  const stages = data.funnel ?? data.stages ?? [];
+  const money = data.moneyByCurrency ?? {};
+  const currency = state.meta?.currency ?? "RUB";
+  const card = (label, value) => `<div class="kpi"><div class="kpi-label">${label}</div><div class="kpi-value">${value}</div></div>`;
+  return `<div class="kpi-row">${card("Выручка", fmtAggregateMoney(revenue, money.won, currency))}
+    ${card("Успешных закрытий", fmtNum(won))}
+    ${card("Активных сделок", fmtNum(count))}
+    ${card("Сумма активных", fmtAggregateMoney(activeSum, money.active, currency))}</div>
+    <div class="panel"><div class="panel-head"><h2 class="panel-title">Рабочие стадии</h2></div>
+      <div class="funnel-list">${stages.map(stage => barRow(stage.name, stage.count ?? 0,
+        Math.max(1,...stages.map(s => s.count ?? 0)), `${fmtNum(stage.count)} · ${fmtAggregateMoney(stage.sum, stage.currencies, currency)}`)).join("")}</div>
+    </div>`;
+}
+
+function qualityNotice(data) {
+  const messages = [];
+  if (data.aggregateQuality) {
+    messages.push(data.aggregateQuality.complete
+      ? "KPI и текущие остатки: агрегаты CRM по текущей семантике и дате закрытия. История, динамика и списки: отдельная детализация."
+      : "Часть агрегатов CRM недоступна или усечена. Н/д означает неизвестное значение, а не ноль; подстановки из выборки сделок нет.");
+    if (Object.values(data.moneyByCurrency ?? {}).some(v => Object.keys(v).length > 1)) {
+      messages.push("Суммы по разным валютам показаны отдельно, без пересчёта и сложения.");
+    }
+  }
+  if (data.freshness?.quality?.detailsPending) messages.push("Детализация ещё собирается. Показатели агрегатов уже доступны; таблицы и сигналы ниже пока не заполнены.");
+  else if (data.freshness?.quality?.detailsComplete === false) {
+    messages.push("Неполная детализация: суммы, количества, рейтинги и списки из снимка относятся только к загруженным строкам. Ноль в детализации не подтверждает отсутствие записей.");
+  }
+  return messages.length ? `<div class="panel" role="status"><div class="muted-note">${messages.map(esc).join(" ")}</div></div>` : "";
+}
+
 function renderScreen() {
   if (state.sessionLost) return;
   const data = state.data;
@@ -2071,7 +2119,7 @@ function renderScreen() {
     "12": screen12,
   };
   const render = renderers[data.screen];
-  view.innerHTML = render ? render(data) : `<div class="panel"><div class="empty-block"><h3>Экран в разработке</h3></div></div>`;
+  view.innerHTML = render ? qualityNotice(data) + (data.aggregateQuality && data.freshness?.quality?.detailsPending ? renderAggregatePending(data) : render(data)) : `<div class="panel"><div class="empty-block"><h3>Экран в разработке</h3></div></div>`;
   bindView();
 }
 
@@ -2204,7 +2252,7 @@ async function openDeals(body, title) {
   }
   $("#drawerTitle").textContent = json.label || title || "Сделки";
   $("#drawerSum").textContent = `${fmtNum(json.total)} сделок · ${fmtMoney(json.sum, state.meta?.currency ?? "RUB")}${
-    json.truncated ? " · показаны первые 300" : ""
+    (json.truncated ? " · показаны первые 300" : "") + (json.quality?.detailsComplete === false ? " · неполная выборка" : "")
   }`;
   $("#drawerBody").innerHTML = json.rows.length
     ? json.rows
@@ -2225,7 +2273,7 @@ async function openDeals(body, title) {
           </div>`,
         )
         .join("")
-    : `<div class="deal-detail"><div class="muted-note">Под этот фильтр сделок нет.</div></div>`;
+    : `<div class="deal-detail"><div class="muted-note">${json.quality?.detailsComplete === false ? "В загруженной выборке сделок нет; полнота не подтверждена." : "Под этот фильтр сделок нет."}</div></div>`;
   $("#drawerBody").querySelectorAll("[data-drawer-deal]").forEach((el) =>
     el.addEventListener("click", () => openDealDetail(el.dataset.drawerDeal)),
   );
@@ -3255,7 +3303,7 @@ async function init() {
     building: json?.building,
     progress: json?.progress ?? null,
   });
-  if (json?.ready) {
+  if (json?.ready || (json?.referenceReady && ["01","04"].includes(state.screen))) {
     setFiltersLocked(false);
     if (await loadMeta()) {
       await loadScreen();

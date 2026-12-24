@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import * as A from "./lib/analytics.js";
+import { loadDealAggregates, aggregateTotals } from "./lib/deal-aggregate.js";
 import {
   AccessError,
   MAX_BINDINGS,
@@ -104,13 +105,18 @@ async function refresh(snapshot, portal) {
   try {
     // Отозванная/вытесненная запись не должна продолжать сборку или публиковать
     // запоздалый результат. Проверяем и между отдельными операциями.
-    const guarded = Object.fromEntries(["get", "post", "paged", "raw"].map(method => [method, async (...args) => {
+    const guarded = Object.fromEntries(["get", "post", "pagedResult", "raw"].map(method => [method, async (...args) => {
       if (snapshot.invalid) throw snapshot.invalid;
       const result = await portal[method](...args);
       if (snapshot.invalid) throw snapshot.invalid;
       return result;
     }]));
     const data = await buildSnapshot(guarded, {
+      onReference: reference => {
+        if (snapshot.invalid) return;
+        snapshot.reference = reference;
+        snapshot.referenceAt = Date.now();
+      },
       onProgress: (key, detail) => {
         if (snapshot.invalid) return;
         const index = snapshot.progress.steps.findIndex((step) => step.key === key);
@@ -126,6 +132,8 @@ async function refresh(snapshot, portal) {
     });
     if (snapshot.invalid) return;
     snapshot.data = data;
+    snapshot.reference = null;
+    snapshot.referenceAt = 0;
     snapshot.at = Date.now();
     snapshot.error = null;
     snapshot.lastDurationMs = Date.now() - startedAt;
@@ -307,16 +315,30 @@ function publicProgress(snapshot) {
   return { ...snapshot.progress, steps: snapshot.progress.steps.map(step => ({ ...step, detail: "" })) };
 }
 
-function freshness(snapshot) {
+// Не публикуем размеры нефильтрованных служебных выборок или ID чужих воронок.
+function publicQuality(quality) {
+  if (!quality) return null;
+  const { sources, notes, ...rest } = quality;
   return {
-    builtAt: snapshot.at ? new Date(snapshot.at).toISOString() : null,
-    ageMs: snapshot.at ? Date.now() - snapshot.at : null,
+    ...rest,
+    notes: rest.detailsComplete ? [] : ["Вспомогательная выборка неполна; детализация и выводы по ней ограничены."],
+    sources: Object.fromEntries(Object.entries(sources ?? {}).filter(([key]) => !key.startsWith("stages:"))
+      .map(([key, value]) => [key, { complete: value.complete, reason: value.reason }])),
+  };
+}
+
+function freshness(snapshot) {
+  const at = snapshot.at || snapshot.referenceAt;
+  return {
+    builtAt: at ? new Date(at).toISOString() : null,
+    ageMs: at ? Date.now() - at : null,
+    detailReady: Boolean(snapshot.data),
     building: snapshot.building,
     refreshMs: REFRESH_MS,
     progress: publicProgress(snapshot),
     warning: snapshot.error ? failureText(snapshot.error) : null,
     errorKind: snapshot.error?.kind ?? null,
-    quality: snapshot.data?.quality ?? null,
+    quality: publicQuality((snapshot.data ?? snapshot.reference)?.quality),
   };
 }
 
@@ -338,21 +360,45 @@ function emptyContext(filters) {
   };
 }
 
+function compareKnown(current, previous, money = false) {
+  const a = money ? current.sum : current.count;
+  const b = money ? previous.sum : previous.count;
+  if (a === null || b === null || (money && current.currency && previous.currency && current.currency !== previous.currency)) return null;
+  return A.comparePeriods(a, b);
+}
+function aggregateStage(stage, aggregate, activeCurrency) {
+  const totals = aggregateTotals(aggregate, group => String(group.stageId) === stage.code && Number(group.categoryId) === stage.categoryId);
+  return { ...stage, count: totals.count, sum: totals.currency && activeCurrency && totals.currency !== activeCurrency ? null : totals.sum,
+    currencies: totals.currencies, currency: totals.currency };
+}
+function aggregateStages(rows, aggregate, currency) {
+  const stages = [...rows];
+  for (const group of aggregate.groups) {
+    const categoryId = Number(group.categoryId);
+    const code = String(group.stageId);
+    if (!stages.some(row => row.code === code && row.categoryId === categoryId)) {
+      stages.push({ code, categoryId, name: code, sort: 9999, avgAge: null, medianAge: null, maxAge: null, dealIds: [] });
+    }
+  }
+  return stages.map(stage => aggregateStage(stage, aggregate, currency));
+}
+function qualityForScreen(snapshot, filters, selected = null) {
+  const f = freshness(snapshot);
+  if (selected) { f.quality = publicQuality(selected.quality); f.detailReady = !selected.quality.detailsPending; if (selected !== snapshot.data) f.builtAt = selected === snapshot.reference ? new Date(snapshot.referenceAt).toISOString() : selected.builtAt; }
+  if (f.quality && f.quality.closedSince && filters.range.prevFrom < new Date(f.quality.closedSince)) {
+    f.quality.detailsComplete = false;
+    f.quality.notes = [...f.quality.notes, "Выбранный или сравнительный период выходит за окно детализации."];
+  }
+  return f;
+}
+
 // ---- экраны ----------------------------------------------------------------
-async function screen01(snap, filters, now, snapshot) {
+async function screen01(snap, filters, now, snapshot, aggregate) {
   const deals = filterDeals(snap, filters);
   const sales = A.salesInPeriod(deals, filters.range, snap.successEntryByDeal);
-  const prevSales = A.salesInPeriod(
-    deals,
-    { from: filters.range.prevFrom, to: filters.range.prevTo },
-    snap.successEntryByDeal,
-  );
-  const summary = A.summarizeSales(sales);
-  const prev = A.summarizeSales(prevSales);
-  const outcomes = A.outcomesInPeriod(deals, filters.range, snap.successEntryByDeal, snap.failEntryByDeal);
-  const closedTotal = outcomes.success.length + outcomes.fail.length;
-  const winRate = closedTotal ? (outcomes.success.length / closedTotal) * 100 : null;
-  const active = deals.filter((d) => d.stageSemanticId === "P");
+  const { won, fail, prevWon, open } = aggregate;
+  const closedTotal = won.count === null || fail.count === null ? null : won.count + fail.count;
+  const winRate = closedTotal ? (won.count / closedTotal) * 100 : null;
 
   const plans = (await planStore.list()).filter(plan => planVisibleInScope(plan, filters.scope));
   const revenuePlan = A.budgetFact(plans, {
@@ -361,7 +407,12 @@ async function screen01(snap, filters, now, snapshot) {
     scopeId: filters.categoryId === null ? "ALL" : filters.categoryId,
     range: filters.range,
   });
-  const revenuePlanFact = A.planFact({ plan: revenuePlan, fact: summary.revenue, range: filters.range, now });
+  const planCurrency = snap.deals[0]?.currency ?? null;
+  const planKnown = won.sum !== null && (!won.currency || won.currency === planCurrency) &&
+    filters.managerId == null && !filters.departmentId;
+  const revenuePlanFact = planKnown
+    ? A.planFact({ plan: revenuePlan, fact: won.sum, range: filters.range, now })
+    : { hasPlan: !!revenuePlan, plan: revenuePlan?.target ?? null, fact: null, pct: null, status: "unavailable" };
 
   const team = A.groupSales(sales, (s) => s.assignedById).map((row) => ({
     managerId: row.key,
@@ -372,12 +423,8 @@ async function screen01(snap, filters, now, snapshot) {
     share: row.share,
   }));
 
-  const funnel = A.funnelSnapshot(deals, snap.stages, filters.categoryId, snap.stageEnteredAt, now).map((stage) => ({
-    ...stage,
-    share: active.reduce((sum, d) => sum + (Number(d.amount) || 0), 0)
-      ? (stage.sum / active.reduce((sum, d) => sum + (Number(d.amount) || 0), 0)) * 100
-      : 0,
-  }));
+  const funnel = aggregateStages(A.funnelSnapshot(deals, snap.stages, filters.categoryId, snap.stageEnteredAt, now), aggregate.active, open.currency)
+    .map(stage => ({ ...stage, share: open.sum && stage.sum !== null ? stage.sum / open.sum * 100 : null }));
 
   const signals = A.attentionSignals(deals, {
     activityByDeal: snap.activityByDeal,
@@ -388,31 +435,34 @@ async function screen01(snap, filters, now, snapshot) {
   return {
     ...emptyContext(filters),
     screen: "01",
-    freshness: freshness(snapshot),
+    freshness: qualityForScreen(snapshot, filters),
+    aggregateQuality: aggregate.quality,
+    aggregateCurrency: { won: won.currency, fail: fail.currency, active: open.currency },
+    moneyByCurrency: { won: won.currencies, fail: fail.currencies, active: open.currencies },
     kpi: {
-      revenue: summary.revenue,
-      revenueDelta: A.comparePeriods(summary.revenue, prev.revenue),
-      salesCount: summary.count,
-      countDelta: A.comparePeriods(summary.count, prev.count),
-      avgCheck: summary.avg,
-      avgDelta: A.comparePeriods(summary.avg, prev.avg),
+      revenue: won.sum,
+      revenueDelta: compareKnown(won, prevWon, true),
+      salesCount: won.count,
+      countDelta: compareKnown(won, prevWon),
+      avgCheck: won.avg,
+      avgDelta: won.avg === null || prevWon.avg === null || (won.currency && prevWon.currency && won.currency !== prevWon.currency) ? null : A.comparePeriods(won.avg, prevWon.avg),
       winRate,
       plan: revenuePlanFact,
     },
     active: {
-      count: active.length,
-      sum: active.reduce((sum, d) => sum + (Number(d.amount) || 0), 0),
-      stuck: signals.find((s) => s.key === "stuck")?.count ?? 0,
+      count: open.count,
+      sum: open.sum,
+      stuck: snap.quality.detailsPending ? null : signals.find((s) => s.key === "stuck")?.count ?? 0,
     },
-    attention: signals,
-    dynamics: A.dynamics(sales, filters.range, "auto"),
+    attention: snap.quality.detailsPending ? [] : signals,
+    dynamics: snap.quality.detailsPending ? [] : A.dynamics(sales, filters.range, "auto"),
     team: team.slice(0, 8),
     funnel,
     outcomes: {
-      success: outcomes.success.length,
-      fail: outcomes.fail.length,
-      successSum: outcomes.success.reduce((s, d) => s + (Number(d.amount) || 0), 0),
-      failSum: outcomes.fail.reduce((s, d) => s + (Number(d.amount) || 0), 0),
+      success: won.count,
+      fail: fail.count,
+      successSum: won.sum,
+      failSum: fail.sum,
     },
     topDeals: A.sortDealsForList(sales).slice(0, 5).map((d) => dealCard(snap, d, now)),
     // Список «последние сделки» — независимо от периода продаж: свежие по дате создания.
@@ -561,7 +611,7 @@ async function screen03(snap, filters, now, snapshot) {
   };
 }
 
-async function screen04(snap, filters, now, snapshot) {
+async function screen04(snap, filters, now, snapshot, aggregate) {
   const deals = filterDeals(snap, filters);
   const active = deals.filter((d) => d.stageSemanticId === "P");
   const stageFilter = (row) => filters.categoryId === null || row.categoryId === filters.categoryId;
@@ -573,16 +623,10 @@ async function screen04(snap, filters, now, snapshot) {
   );
   const snapshotStages = A.funnelSnapshot(deals, snap.stages, filters.categoryId, snap.stageEnteredAt, now);
   const movementByCode = new Map(movement.map((row) => [row.code, row]));
-  const stages = snapshotStages.map((stage) => ({ ...stage, movement: movementByCode.get(stage.code) ?? null }));
+  const { won, fail, prevWon, prevFail, open } = aggregate;
+  const stages = aggregateStages(snapshotStages, aggregate.active, open.currency).map(stage => ({ ...stage, movement: movementByCode.get(stage.code) ?? null }));
 
   const outcomes = A.outcomesInPeriod(deals, filters.range, snap.successEntryByDeal, snap.failEntryByDeal);
-  const prevOutcomes = A.outcomesInPeriod(
-    deals,
-    { from: filters.range.prevFrom, to: filters.range.prevTo },
-    snap.successEntryByDeal,
-    snap.failEntryByDeal,
-  );
-
   const cycleOf = (rows) => {
     const values = [];
     for (const deal of rows) {
@@ -593,7 +637,7 @@ async function screen04(snap, filters, now, snapshot) {
     return {
       avg: values.length ? values.reduce((s, v) => s + v, 0) / values.length : null,
       median: values.length ? A.median(values) : null,
-      sample: values.length,
+      sample: snap.quality.detailsPending ? null : values.length,
     };
   };
 
@@ -611,25 +655,28 @@ async function screen04(snap, filters, now, snapshot) {
   return {
     ...emptyContext(filters),
     screen: "04",
-    freshness: freshness(snapshot),
+    freshness: qualityForScreen(snapshot, filters),
+    aggregateQuality: aggregate.quality,
+    aggregateCurrency: { won: won.currency, fail: fail.currency, active: open.currency },
+    moneyByCurrency: { won: won.currencies, fail: fail.currencies, active: open.currencies },
     stages,
     totals: {
-      activeCount: active.length,
-      activeSum: active.reduce((sum, d) => sum + (Number(d.amount) || 0), 0),
-      success: outcomes.success.length,
-      successSum: outcomes.success.reduce((s, d) => s + (Number(d.amount) || 0), 0),
-      fail: outcomes.fail.length,
-      failSum: outcomes.fail.reduce((s, d) => s + (Number(d.amount) || 0), 0),
-      prevSuccess: prevOutcomes.success.length,
-      prevFail: prevOutcomes.fail.length,
+      activeCount: open.count,
+      activeSum: open.sum,
+      success: won.count,
+      successSum: won.sum,
+      fail: fail.count,
+      failSum: fail.sum,
+      prevSuccess: prevWon.count,
+      prevFail: prevFail.count,
     },
     cycle: { success: cycleOf(outcomes.success), fail: cycleOf(outcomes.fail) },
-    startedInPeriod: { success: startedInPeriod(outcomes.success), fail: startedInPeriod(outcomes.fail) },
+    startedInPeriod: { success: snap.quality.detailsPending ? null : startedInPeriod(outcomes.success), fail: snap.quality.detailsPending ? null : startedInPeriod(outcomes.fail) },
     noMovement: {
-      count: noMovement.length,
-      sum: noMovement.reduce((sum, d) => sum + (Number(d.amount) || 0), 0),
+      count: snap.quality.detailsPending ? null : noMovement.length,
+      sum: snap.quality.detailsPending ? null : noMovement.reduce((sum, d) => sum + (Number(d.amount) || 0), 0),
     },
-    ageBuckets,
+    ageBuckets: snap.quality.detailsPending ? [] : ageBuckets,
     historyAvailable: snap.quality.historyAvailable,
   };
 }
@@ -1214,7 +1261,7 @@ async function readJsonBody(req, limit = 128 * 1024) {
   }
 }
 
-function snapshotOrWait(res, snapshot) {
+function snapshotOrWait(res, snapshot, allowReference = false) {
   cache.expireData(snapshot);
   if (snapshot.invalid) {
     const {status, payload} = errorResponse(snapshot.invalid);
@@ -1222,6 +1269,7 @@ function snapshotOrWait(res, snapshot) {
     return null;
   }
   if (snapshot.data) return snapshot.data;
+  if (allowReference && snapshot.reference) return snapshot.reference;
   const kind = snapshot.error?.kind ?? "loading";
   if (kind === "loading") {
     sendJson(res, 202, {
@@ -1319,10 +1367,11 @@ export const server = http.createServer(async (req, res) => {
       sendJson(res, 200, {
         ok: true,
         ready: Boolean(snapshot.data),
+        referenceReady: Boolean(snapshot.data || snapshot.reference),
         dataUnavailable: !snapshot.data && Boolean(snapshot.error),
         building: snapshot.building,
         progress: publicProgress(snapshot),
-        builtAt: snapshot.at ? new Date(snapshot.at).toISOString() : null,
+        builtAt: (snapshot.at || snapshot.referenceAt) ? new Date(snapshot.at || snapshot.referenceAt).toISOString() : null,
         refreshMs: REFRESH_MS,
         warning: snapshot.error ? failureText(snapshot.error) : null,
         kind,
@@ -1332,7 +1381,7 @@ export const server = http.createServer(async (req, res) => {
 
     // Кто я и что мне разрешено — доступно ещё до готовности снимка.
     if (url.pathname === "/api/me") {
-      const snap = snapshot.data;
+      const snap = snapshot.data ?? snapshot.reference;
       const scope = snap ? await scopeFor(snap, identity) : null;
       const departments = snap
         ? (identity.userId ? identity.departmentIds : [])
@@ -1364,7 +1413,7 @@ export const server = http.createServer(async (req, res) => {
     }
 
     if (url.pathname === "/api/meta") {
-      const snap = snapshotOrWait(res, snapshot);
+      const snap = snapshotOrWait(res, snapshot, true);
       if (!snap) return;
       const scope = await scopeFor(snap, identity);
       const visibleFunnels = allowedFunnels(snap.funnels, scope);
@@ -1392,8 +1441,8 @@ export const server = http.createServer(async (req, res) => {
         departments: snap.departments.map((d) => ({ id: d.id, name: d.name })),
         currency: visibleDeals[0]?.currency ?? "RUB",
         totals: {
-          deals: visibleDeals.length,
-          active: visibleDeals.filter((d) => d.stageSemanticId === "P").length,
+          deals: snap.quality.detailsPending ? null : visibleDeals.length,
+          active: snap.quality.detailsPending ? null : visibleDeals.filter((d) => d.stageSemanticId === "P").length,
           users: snap.users.length,
         },
       });
@@ -1414,7 +1463,8 @@ export const server = http.createServer(async (req, res) => {
     }
 
     if (url.pathname.startsWith("/api/screen/")) {
-      const snap = snapshotOrWait(res, snapshot);
+      const screen = url.pathname.split("/").pop();
+      const snap = snapshotOrWait(res, snapshot, screen === "01" || screen === "04");
       if (!snap) return;
       const scope = await scopeFor(snap, identity);
       if (scope.mode === "NONE") {
@@ -1428,7 +1478,6 @@ export const server = http.createServer(async (req, res) => {
         return;
       }
       const now = new Date();
-      const screen = url.pathname.split("/").pop();
       const builder = {
         "01": screen01,
         "02": screen02,
@@ -1447,7 +1496,17 @@ export const server = http.createServer(async (req, res) => {
         sendJson(res, 404, { error: "Экран пока не реализован" });
         return;
       }
-      sendJson(res, 200, await builder(scopedSnapshot(snap, scope), filters, now, snapshot));
+      const scoped = scopedSnapshot(snap, scope);
+      const aggregate = screen === "01" || screen === "04"
+        ? await loadDealAggregates({ post: async (...args) => {
+          if (snapshot.invalid) throw snapshot.invalid;
+          const answer = await portal.post(...args);
+          if (snapshot.invalid) throw snapshot.invalid;
+          return answer;
+        } }, scoped, filters) : null;
+      const result = await builder(scoped, filters, now, snapshot, aggregate);
+      result.freshness = qualityForScreen(snapshot, filters, snap);
+      sendJson(res, 200, result);
       return;
     }
 
@@ -1486,7 +1545,7 @@ export const server = http.createServer(async (req, res) => {
         sendJson(res, 403, noAccessBody(scope));
         return;
       }
-      sendJson(res, 200, dealsPayload(scopedSnapshot(snap, scope), filters, body, new Date()));
+      sendJson(res, 200, { ...dealsPayload(scopedSnapshot(snap, scope), filters, body, new Date()), quality: qualityForScreen(snapshot, filters).quality });
       return;
     }
 

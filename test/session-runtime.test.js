@@ -66,9 +66,9 @@ test("сборщик пробрасывает 401/403 на каждом исто
     for (const status of [401,403]) {
       const read = async path => {
         if (path === endpoint) throw new PortalError("access_denied", "test", status);
-        return { payload: [], meta: { hasMore: false } };
+        return { payload: path === "/deal-categories" ? [{id:7}] : [], meta: { hasMore: false } };
       };
-      await assert.rejects(buildSnapshot({ get: read, post: read, paged: async path => (await read(path)).payload }, { logger: {log() {}} }), {status});
+      await assert.rejects(buildSnapshot({ get: read, post: read, pagedResult: async path => ({ rows: (await read(path)).payload, quality: { complete: true, received: 0 } }) }, { logger: {log() {}} }), {status});
     }
   }
 });
@@ -108,6 +108,14 @@ test("HTTP: реальные маршруты под двумя сотрудни
     if (path === "/statuses/search") return response([{statusId:"C7:NEW",semantics:"P",name:"New"}]);
     if (path === "/users") return response([{id:1,name:"A"},{id:2,name:"B"}]);
     if (path === "/departments") return response([{id:9,name:"Sales"}]);
+    if (path === "/deals/aggregate") {
+      const body = JSON.parse(init.body);
+      assert.equal(body.filter.categoryId, 7);
+      const active = body.filter.stageSemanticId === "P";
+      const count = active ? 1 : 0;
+      return response({ count, meta: {truncated:false,totalRecords:count,recordsProcessed:count},
+        groups: active ? [{categoryId:7,stageId:"C7:NEW",currency:"RUB",count:1,aggregates:{amount:{sum:userId*1000}}}] : [] });
+    }
     if (path === "/deals/search") {
       if (gate && token === gate.token) { gate.entered(); await gate.promise; }
       return response([{id: userId*100, title:"Deal-"+userId, categoryId:7, stageId:"C7:NEW",stageSemanticId:"P",amount:userId*1000, assignedById:userId,companyId:userId,createdAt:date}]);
@@ -150,10 +158,22 @@ test("HTTP: реальные маршруты под двумя сотрудни
     for(let n=1;n<=12;n++) {
       const screen=await req("/api/screen/"+String(n).padStart(2,"0")+"?categoryId=7",token);
       assert.equal(screen.status,200,"screen "+n);
+      if (n===1 || n===4) {
+        assert.equal(screen.json.aggregateQuality.complete,true);
+        assert.equal(n===1 ? screen.json.active.sum : screen.json.totals.activeSum,id*1000);
+      }
       assert.ok(!JSON.stringify(screen.json).includes("987654321"));
       assert.ok(!JSON.stringify(screen.json).includes("Deal-"+(3-id)));
     }
   }
+  // Aggregate 422 is not a fabricated zero or a fallback to the detail sample.
+  failures.set(b,{path:"/deals/aggregate",status:422,code:"AGGREGATION_LIMIT_EXCEEDED"});
+  const partial=await req("/api/screen/01?categoryId=7",b);
+  assert.equal(partial.status,200);
+  assert.equal(partial.json.kpi.revenue,null);
+  assert.equal(partial.json.active.count,null);
+  assert.equal(partial.json.aggregateQuality.active.reason,"aggregate_limit");
+  failures.delete(b);
   // 503 in a critical source: prior snapshot remains marked stale.
   failures.set(b,{path:"/deals/search",status:503,code:"BITRIX_UNAVAILABLE"});
   await req("/api/refresh",b,{method:"POST"});
@@ -176,12 +196,25 @@ test("HTTP: реальные маршруты под двумя сотрудни
   const initial=await req("/api/progress",a2);
   assert.notEqual(initial.context,pa.context);
   await enteredPromise;
+  const early = await req("/api/screen/01?categoryId=7",a2);
+  assert.equal(early.status,200);
+  assert.equal(early.json.aggregateQuality.complete,true);
+  assert.equal(early.json.active.sum,1000);
+  assert.equal(early.json.freshness.quality.detailsPending,true);
+  assert.equal((await req("/api/screen/05?categoryId=7",a2)).status,202);
   failures.set(a2,{path:"/me",status:401,code:"SESSION_REQUIRED"});
   assert.equal((await req("/api/meta",a2)).status,401);
   release(); gate=null;
   failures.delete(a2);
   await new Promise(r=>setTimeout(r,25));
   assert.equal((await req("/api/meta",a2)).status,401,"late build may not restore data");
+  const a3="Bearer vibe_session_athird";
+  await wait(a3,p=>p.json.ready);
+  failures.set(a3,{path:"/deals/aggregate",status:403,code:"BITRIX_ACCESS_DENIED"});
+  assert.equal((await req("/api/screen/04?categoryId=7",a3)).status,403);
+  failures.delete(a3);
+  assert.equal((await req("/api/meta",a3)).status,403);
+  assert.equal((await req("/api/meta",b)).status,200);
   // Revocation of app key invalidates all sessions even if later /me succeeds.
   globalKeyRevoked=true;
   assert.equal((await req("/api/progress",a)).status,401);
