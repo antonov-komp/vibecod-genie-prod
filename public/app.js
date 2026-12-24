@@ -82,13 +82,13 @@ function fmtNum(value) {
 }
 
 function fmtMoneyFull(value, currency = "RUB") {
-  if (value == null || !Number.isFinite(Number(value))) return "н/д";
+  if (value == null || currency==null || !Number.isFinite(Number(value))) return "н/д";
   const suffix = currency === "RUB" ? " ₽" : ` ${currency}`;
   return `${nf.format(Math.round(Number(value) || 0))}${suffix}`;
 }
 
 function fmtMoney(value, currency = "RUB") {
-  if (value == null || !Number.isFinite(Number(value))) return "н/д";
+  if (value == null || currency==null || !Number.isFinite(Number(value))) return "н/д";
   const v = Number(value) || 0;
   const abs = Math.abs(v);
   const suffix = currency === "RUB" ? "₽" : currency;
@@ -359,7 +359,7 @@ async function loadScreen({ silent = false } = {}) {
   if (state.sessionLost) return;
   const requestId = ++state.requestId;
   state.loading = true;
-  if (!state.data && !silent) renderSkeleton();
+  if (!silent) { state.data = null; renderSkeleton(); }
   const { res, json } = await api(`/api/screen/${state.screen}?${queryString().toString()}`);
   if (requestId !== state.requestId) return;
   state.loading = false;
@@ -381,6 +381,11 @@ async function loadScreen({ silent = false } = {}) {
   state.lastBuiltAt = json.freshness?.builtAt ?? null;
   showState(json.freshness?.warning, json.freshness?.warning ? "info" : null);
   renderScreen();
+  // Короткий повтор только для агрегатного ответа, пока фоновая
+  // детализация конкретного экрана не завершилась. Смена фильтра отменяет показ.
+  if(json.freshness?.quality?.detailsPending){
+    setTimeout(()=>{if(!state.sessionLost&&requestId===state.requestId&&!state.loading)void loadScreen({silent:true});},2000);
+  }
 }
 
 function showState(text, tone) {
@@ -582,16 +587,16 @@ function updateChip(freshnessInfo) {
 function tickerFacts() {
   const data = state.data;
   const meta = state.meta;
-  const currency = meta?.currency ?? "RUB";
+  const currency = data?.freshness?.quality?.detailCurrency ?? meta?.currency ?? "RUB";
   const facts = [];
   const revenue = data?.kpi?.revenue;
-  if (Number.isFinite(revenue)) facts.push(`выручка периода ${fmtMoney(revenue, data?.aggregateCurrency?.won ?? currency)}`);
+  if (Number.isFinite(revenue) && (!data?.freshness?.quality?.mixedCurrencies || data?.aggregateQuality)) facts.push(`выручка периода ${fmtMoney(revenue, data?.aggregateCurrency?.won ?? currency)}`);
   const sales = data?.kpi?.salesCount ?? data?.kpi?.count;
   if (Number.isFinite(sales)) facts.push(`продаж ${fmtNum(sales)}`);
   const activeCount = data?.active?.count ?? data?.totals?.activeCount;
   const activeSum = data?.active?.sum ?? data?.totals?.activeSum;
   if (Number.isFinite(activeCount)) {
-    facts.push(`в работе ${fmtNum(activeCount)} сделок${activeSum == null ? "" : " на " + fmtMoney(activeSum, data?.aggregateCurrency?.active ?? currency)}`);
+    facts.push(`в работе ${fmtNum(activeCount)} сделок${activeSum == null || (data?.freshness?.quality?.moneyDetailsUnavailable&&!data?.aggregateQuality) ? "" : " на " + fmtMoney(activeSum, data?.aggregateCurrency?.active ?? currency)}`);
   }
   const signal = data?.attention?.find((item) => item.count > 0);
   if (signal) facts.push(`${signal.title.toLowerCase()}: ${fmtNum(signal.count)}`);
@@ -670,7 +675,9 @@ async function syncTick() {
     building: json.building,
     progress: json.progress,
   });
-  if (json.builtAt && (json.builtAt !== state.lastBuiltAt || Boolean(json.ready) !== Boolean(state.data?.freshness?.detailReady))) {
+  const f=state.data?.freshness;
+  const detailExpired=f?.detailBuiltAt && Date.now()-new Date(f.detailBuiltAt).getTime()>=(f.detailRefreshMs??120000);
+  if (json.builtAt && (json.builtAt !== state.lastBuiltAt || f?.quality?.detailsPending || (f?.quality?.detailsUnavailable&&!f?.quality?.moneyDetailsUnavailable) || detailExpired)) {
     await loadScreen({ silent: true });
   }
 }
@@ -865,7 +872,7 @@ function barRow(label, value, max, right) {
 
 // ---------- экран 01 ----------
 function screen01(data) {
-  const currency = state.meta?.currency ?? "RUB";
+  const currency = data.freshness?.quality?.detailCurrency ?? state.meta?.currency ?? "RUB";
   const plan = data.kpi.plan;
   const funnelUsesCount = data.active.sum == null;
   const funnelMax = Math.max(...data.funnel.map(f => (funnelUsesCount ? f.count : f.sum) ?? 0), 1);
@@ -1051,7 +1058,7 @@ function statusText(status) {
 
 // ---------- экран 02 ----------
 function screen02(data) {
-  const currency = state.meta?.currency ?? "RUB";
+  const currency = data.freshness?.quality?.detailCurrency ?? state.meta?.currency ?? "RUB";
   const metric = state.chartMetric;
   const metricLabel = { revenue: "Сумма", count: "Количество", avg: "Средний чек" }[metric];
   const distribution = data.sizeDistribution;
@@ -1214,7 +1221,7 @@ function planBlock(title, pf, currency, unit) {
 }
 
 function screen03(data) {
-  const currency = state.meta?.currency ?? "RUB";
+  const currency = data.freshness?.quality?.detailCurrency ?? state.meta?.currency ?? "RUB";
   const gap = data.gap;
   return `
     ${
@@ -1348,7 +1355,7 @@ function scopeLabel(plan) {
 
 // ---------- экран 04 ----------
 function screen04(data) {
-  const currency = state.meta?.currency ?? "RUB";
+  const currency = data.freshness?.quality?.detailCurrency ?? state.meta?.currency ?? "RUB";
   return `
     <div class="kpi-row">
       <div class="kpi"><div class="kpi-label">Активных сделок</div><div class="kpi-value">${fmtNum(data.totals.activeCount)}</div>
@@ -1443,7 +1450,7 @@ function screen04(data) {
 
 // ---------- экран 05 ----------
 function screen05(data) {
-  const currency = state.meta?.currency ?? "RUB";
+  const currency = data.freshness?.quality?.detailCurrency ?? state.meta?.currency ?? "RUB";
   if (!data.historyAvailable) {
     return `<div class="panel"><div class="muted-note">История стадий недоступна: когортную конверсию посчитать нельзя. Проверьте права ключа на историю стадий — без неё экран не показывает нули вместо данных.</div></div>`;
   }
@@ -1499,7 +1506,7 @@ function screen05(data) {
 
 // ---------- экран 06 ----------
 function screen06(data) {
-  const currency = state.meta?.currency ?? "RUB";
+  const currency = data.freshness?.quality?.detailCurrency ?? state.meta?.currency ?? "RUB";
   const rows = data.managers ?? [];
   const hasPlans = rows.some((row) => row.plan?.revenue?.hasPlan || row.plan?.count?.hasPlan);
   return `
@@ -1553,7 +1560,7 @@ function screen06(data) {
 
 // ---------- экран 07 ----------
 function screen07(data) {
-  const currency = state.meta?.currency ?? "RUB";
+  const currency = data.freshness?.quality?.detailCurrency ?? state.meta?.currency ?? "RUB";
   if (data.needsManager) {
     return `<div class="panel">
       <div class="panel-head"><h2 class="panel-title">Выберите менеджера</h2><span class="panel-note">карточка открывается по человеку</span></div>
@@ -1653,7 +1660,7 @@ function screen07(data) {
 
 // ---------- экран 08 ----------
 function screen08(data) {
-  const currency = state.meta?.currency ?? "RUB";
+  const currency = data.freshness?.quality?.detailCurrency ?? state.meta?.currency ?? "RUB";
   const buckets = (data.dynamics ?? []).slice(-14);
   const maxBucket = Math.max(...buckets.map((row) => row.completed), 1);
   const coverageRows = data.coverage.activeDeals
@@ -1757,7 +1764,7 @@ function screen08(data) {
 
 // ---------- экран 09 ----------
 function screen09(data) {
-  const currency = state.meta?.currency ?? "RUB";
+  const currency = data.freshness?.quality?.detailCurrency ?? state.meta?.currency ?? "RUB";
   return `
     <div class="kpi-row">
       <div class="kpi"><div class="kpi-label">Активных сделок</div><div class="kpi-value">${fmtNum(data.totals.activeCount)}</div>
@@ -1811,7 +1818,7 @@ function screen09(data) {
 
 // ---------- экран 10 ----------
 function screen10(data) {
-  const currency = state.meta?.currency ?? "RUB";
+  const currency = data.freshness?.quality?.detailCurrency ?? state.meta?.currency ?? "RUB";
   const maxSize = Math.max(...(data.bySize ?? []).map((row) => row.sum), 1);
   const maxCycle = Math.max(...(data.byCycle ?? []).map((row) => row.sum), 1);
   return `
@@ -1907,7 +1914,7 @@ function screen10(data) {
 
 // ---------- экран 11 ----------
 function screen11(data) {
-  const currency = state.meta?.currency ?? "RUB";
+  const currency = data.freshness?.quality?.detailCurrency ?? state.meta?.currency ?? "RUB";
   const forecast = data.forecast;
   const plan = data.plan;
   const planCard = plan?.hasPlan
@@ -1989,7 +1996,7 @@ function screen11(data) {
 
 // ---------- экран 12 ----------
 function screen12(data) {
-  const currency = state.meta?.currency ?? "RUB";
+  const currency = data.freshness?.quality?.detailCurrency ?? state.meta?.currency ?? "RUB";
   const kpi = data.kpi;
   return `
     <div class="kpi-row">
@@ -1998,9 +2005,9 @@ function screen12(data) {
       <div class="kpi"><div class="kpi-label">Повторные клиенты</div><div class="kpi-value">${fmtNum(kpi.repeatClients)}</div>
         <div class="kpi-foot"><span>${fmtPct(kpi.repeatRevenueShare, 0)} выручки</span></div></div>
       <div class="kpi"><div class="kpi-label">Новые</div><div class="kpi-value">${fmtNum(kpi.newClients)}</div>
-        <div class="kpi-foot"><span>первая покупка в периоде</span></div></div>
+        <div class="kpi-foot"><span>первая покупка в доступном окне</span></div></div>
       <div class="kpi"><div class="kpi-label">Вернувшиеся</div><div class="kpi-value">${fmtNum(kpi.returningClients)}</div>
-        <div class="kpi-foot"><span>покупали и раньше</span></div></div>
+        <div class="kpi-foot"><span>покупали раньше в окне</span></div></div>
       <div class="kpi"><div class="kpi-label">Средний чек клиента</div><div class="kpi-value">${fmtMoney(kpi.avgPerClient, currency)}</div>
         <div class="kpi-foot"><span>${kpi.concentrated ? "высокая концентрация" : "умеренная концентрация"}</span></div></div>
     </div>
@@ -2039,7 +2046,7 @@ function screen12(data) {
 
     <div class="panel"><div class="panel-head"><h2 class="panel-title">Все клиенты периода</h2><span class="panel-note">${fmtNum(data.clients)} компаний · сделки без компании не входят</span></div>
       <table class="table">
-        <thead><tr><th>Компания</th><th class="num">Выручка</th><th class="num">Продажи</th><th class="num">Средний чек</th><th class="num">Всего продаж</th><th>Первая</th><th>Последняя</th></tr></thead>
+        <thead><tr><th>Компания</th><th class="num">Выручка</th><th class="num">Продажи</th><th class="num">Средний чек</th><th class="num">Продаж в окне</th><th>Первая в окне</th><th>Последняя</th></tr></thead>
         <tbody>
           ${(data.byCompany ?? []).length
             ? data.byCompany
@@ -2092,10 +2099,13 @@ function qualityNotice(data) {
       messages.push("Суммы по разным валютам показаны отдельно, без пересчёта и сложения.");
     }
   }
+  if(data.freshness?.quality?.detailsUnavailable&&data.aggregateQuality)messages.push("Детализация недоступна; показаны только подтверждённые агрегаты.");
+  if(data.freshness?.quality?.moneyDetailsUnavailable)messages.push("Суммы подробной выборки несопоставимы. Сводная денежная аналитика из неё не отображается.");
   if (data.freshness?.quality?.detailsPending) messages.push("Детализация ещё собирается. Показатели агрегатов уже доступны; таблицы и сигналы ниже пока не заполнены.");
   else if (data.freshness?.quality?.detailsComplete === false) {
     messages.push("Неполная детализация: суммы, количества, рейтинги и списки из снимка относятся только к загруженным строкам. Ноль в детализации не подтверждает отсутствие записей.");
   }
+  for(const note of data.freshness?.quality?.notes??[])if(!messages.includes(note))messages.push(note);
   return messages.length ? `<div class="panel" role="status"><div class="muted-note">${messages.map(esc).join(" ")}</div></div>` : "";
 }
 
@@ -2119,7 +2129,7 @@ function renderScreen() {
     "12": screen12,
   };
   const render = renderers[data.screen];
-  view.innerHTML = render ? qualityNotice(data) + (data.aggregateQuality && data.freshness?.quality?.detailsPending ? renderAggregatePending(data) : render(data)) : `<div class="panel"><div class="empty-block"><h3>Экран в разработке</h3></div></div>`;
+  view.innerHTML = render ? qualityNotice(data) + (data.aggregateQuality && (data.freshness?.quality?.detailsPending || data.freshness?.quality?.detailsUnavailable || data.freshness?.quality?.moneyDetailsUnavailable) ? renderAggregatePending(data) : data.detailMoneyUnavailable ? `<div class="panel"><div class="muted-note">Для денежной аналитики проверьте суммы и валюты или сузьте фильтр. Отдельные сделки доступны в детализации.</div></div>` : render(data)) : `<div class="panel"><div class="empty-block"><h3>Экран в разработке</h3></div></div>`;
   bindView();
 }
 
@@ -2251,7 +2261,7 @@ async function openDeals(body, title) {
     return;
   }
   $("#drawerTitle").textContent = json.label || title || "Сделки";
-  $("#drawerSum").textContent = `${fmtNum(json.total)} сделок · ${fmtMoney(json.sum, state.meta?.currency ?? "RUB")}${
+  $("#drawerSum").textContent = `${fmtNum(json.total)} сделок · ${fmtMoney(json.sum, json.quality?.detailCurrency ?? state.meta?.currency ?? "RUB")}${
     (json.truncated ? " · показаны первые 300" : "") + (json.quality?.detailsComplete === false ? " · неполная выборка" : "")
   }`;
   $("#drawerBody").innerHTML = json.rows.length
@@ -2266,7 +2276,7 @@ async function openDeals(body, title) {
             <div class="deal-flags">
               ${d.stageAge !== null ? `<span class="flag">на стадии ${fmtDays(d.stageAge)}</span>` : ""}
               <span class="flag" data-tone="${d.nextAt ? "ok" : "bad"}">${
-                d.nextAt ? `следующее ${fmtDate(d.nextAt)}` : "нет следующего действия"
+                d.nextAt ? `следующее ${fmtDate(d.nextAt)}` : d.activityKnown ? "нет следующего действия" : "действия не подтверждены"
               }</span>
               ${d.lastDoneAt ? `<span class="flag">было ${fmtDate(d.lastDoneAt)}</span>` : ""}
             </div>

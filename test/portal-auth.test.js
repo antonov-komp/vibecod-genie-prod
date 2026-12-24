@@ -16,7 +16,7 @@ const headers = (authorization = SESSION_A, id = "42") => ({
 const client = (authorization = SESSION_A, extra = {}) =>
   createUserPortalClient({ appKey: APP, authorization, logger: silent, ...extra });
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-const me = (id = "42", extra = {}) => ({ success: true, data: { type: "oauth_app", portal: "company.example", currentUser: { bitrixUserId: id }, ...extra } });
+const me = (id = "42", extra = {}) => ({ success: true, data: { type: "oauth_app", portal: "company.example", accessMode:"READONLY", scopes:["crm","user","department"], currentUser: { bitrixUserId: id }, ...extra } });
 const profile = (extra = {}) => ({ success: true, data: { id: 42, active: true, name: "Test", lastName: "User", isAdmin: false, ...extra } });
 const status = (expected) => (err) => {
   assert.ok(err instanceof PortalError);
@@ -98,7 +98,7 @@ test("verifyPortalIdentity сверяет оба профиля и не возв
   const s = sessionFromHeaders(headers());
   const value = await mockFetch(async (url) => url.pathname === "/v1/me" ? json(200, me()) : json(200, profile()),
     () => verifyPortalIdentity(client(), s, { expectedPortal: "company.example" }));
-  assert.deepEqual(value, { userId: 42, portal: "company.example", isAdmin: false, name: "Test User", departmentIds: [], sessionDigest: s.sessionDigest });
+  assert.deepEqual(value, { userId: 42, portal: "company.example", isAdmin: false, name: "Test User", departmentIds: [], sessionDigest: s.sessionDigest, keyPolicy:{type:"oauth_app",accessMode:"READONLY",requiredScopesConfirmed:true} });
   assert.ok(!JSON.stringify(value).includes(SESSION_A));
   assert.ok(!JSON.stringify(value).includes(APP));
 });
@@ -195,4 +195,12 @@ test("единый контекст без сессии не делает ни �
   await mockFetch(async () => assert.fail("Запрос без сессии не допускается"), async () => {
     await assert.rejects(() => createAuthenticatedPortalContext({}, { appKey: APP, logger: silent }), status(401));
   });
+});
+
+test("OAuth READWRITE, неизвестный режим или отсутствующие обязательные scopes отклоняются до CRM",async()=>{
+  for(const [extra,kind] of [[{accessMode:"READWRITE"},"key_policy"],[{accessMode:undefined},"key_policy"],[{scopes:["crm","user"]},"key_scope_policy"]]){
+    let calls=0;
+    await assert.rejects(mockFetch(async()=>{calls++;return json(200,me("42",extra));},()=>verifyPortalIdentity(client(),sessionFromHeaders(headers()))),{kind,status:503});
+    assert.equal(calls,1);
+  }
 });

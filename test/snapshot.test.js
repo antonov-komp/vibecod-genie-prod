@@ -31,7 +31,8 @@ test("normalizeDeal понимает верхний регистр полей п
 test("normalizeDeal: семантика приводится к верхнему регистру, неизвестная пустая", () => {
   assert.equal(normalizeDeal({ id: 1, stageSemanticId: "p" }).stageSemanticId, "P");
   assert.equal(normalizeDeal({ id: 1, stageSemanticId: "X" }).stageSemanticId, "");
-  assert.equal(normalizeDeal({ id: 1 }).currency, "RUB");
+  assert.equal(normalizeDeal({ id: 1 }).currency, null);
+  assert.equal(normalizeDeal({ id: 1 }).amount, null);
 });
 
 test("normalizeDeal: компания и контакт без значения — null", () => {

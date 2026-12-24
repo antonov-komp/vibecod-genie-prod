@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import * as A from "./lib/analytics.js";
-import { loadDealAggregates, aggregateTotals } from "./lib/deal-aggregate.js";
+import { loadDealAggregates, aggregateTotals, readDealAggregate, buildAggregateFilter } from "./lib/deal-aggregate.js";
 import {
   AccessError,
   MAX_BINDINGS,
@@ -21,7 +21,7 @@ import { PortalError, isPortalAccessDenied } from "./lib/portal.js";
 import { createAuthenticatedPortalContext, VIBE_API_BASE_URL } from "./lib/portal-auth.js";
 import { accessStatus, createSessionCache, isTemporaryPortalFailure } from "./lib/session-cache.js";
 import { createSettingsStore, SettingsConflict } from "./lib/settings.js";
-import { buildSnapshot, SNAPSHOT_STEPS } from "./lib/snapshot.js";
+import { buildSnapshot, buildDetailSnapshot, detailProfile, detailCacheKey, SNAPSHOT_STEPS } from "./lib/snapshot.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -36,6 +36,8 @@ const DATA_DIR = process.env.DATA_DIR || (existsSync("/data") ? "/data" : path.j
 const PORTAL_TIMEOUT_MS = Number(process.env.PORTAL_TIMEOUT_MS || 180_000);
 const REFRESH_MS = Math.max(1000, Number(process.env.REFRESH_MS) || 5 * 60_000);
 const RETRY_MS = 30_000;
+const DETAIL_TTL_MS = 120_000;
+const DETAIL_CACHE_MAX = 6;
 
 // Кто имеет право открывать приложение в iframe: платформа Вайбкода и сам портал.
 // Широкий `*` отключает защиту от clickjacking, поэтому origin'ы перечислены явно.
@@ -62,6 +64,8 @@ const TEXT_BY_KIND = {
   cache_expired: "Снимок больше не актуален. Обновите страницу.",
   protocol_error: "Портал вернул неожиданный ответ. Данные скрыты до успешного обновления.",
   no_key: "Приложение запущено без ключа приложения — данные портала недоступны.",
+  key_policy: "Ключ OAuth-приложения должен работать в подтверждённом режиме READONLY.",
+  key_scope_policy: "В ключе OAuth-приложения не подтверждены необходимые права crm, user и department.",
   timeout: "Портал отвечает дольше обычного, данные ещё не обновились. Он под нагрузкой — попробуйте через несколько минут.",
   unreachable: "Не удалось связаться с порталом. Похоже на временный сбой сети.",
   rate_limited: "Слишком много запросов к порталу. Данные обновятся через несколько минут.",
@@ -112,11 +116,6 @@ async function refresh(snapshot, portal) {
       return result;
     }]));
     const data = await buildSnapshot(guarded, {
-      onReference: reference => {
-        if (snapshot.invalid) return;
-        snapshot.reference = reference;
-        snapshot.referenceAt = Date.now();
-      },
       onProgress: (key, detail) => {
         if (snapshot.invalid) return;
         const index = snapshot.progress.steps.findIndex((step) => step.key === key);
@@ -131,6 +130,7 @@ async function refresh(snapshot, portal) {
       },
     });
     if (snapshot.invalid) return;
+    snapshot.details.clear();
     snapshot.data = data;
     snapshot.reference = null;
     snapshot.referenceAt = 0;
@@ -163,6 +163,61 @@ function refreshIfDue(snapshot, portal) {
       (!snapshot.lastAttemptAt || now - snapshot.lastAttemptAt >= RETRY_MS)) {
     void refresh(snapshot, portal);
   }
+}
+
+// Кэш только точного профиля экрана/периода и версии локального доступа.
+// Не хранит ключи или REST-клиент после завершения запроса.
+function ensureDetail(snapshot, portal, reference, filters, screen, body, settingsVersion) {
+  const key = detailCacheKey(screen,filters,body,settingsVersion);
+  const now = Date.now();
+  const existing=snapshot.details.get(key);
+  if(existing && (existing.pending || now-existing.at < (existing.error?RETRY_MS:DETAIL_TTL_MS))) return existing;
+  snapshot.details.delete(key);
+  for (const [k,v] of snapshot.details) if(!v.pending&&now-v.at>=DETAIL_TTL_MS)snapshot.details.delete(k);
+  if([...snapshot.details.values()].filter(v=>v.pending).length>=2)throw new PortalError("rate_limited","detail queue full",429);
+  if(snapshot.details.size>=DETAIL_CACHE_MAX){
+    const evict=[...snapshot.details].find(([,v])=>!v.pending);
+    if(!evict)throw new PortalError("rate_limited","detail queue full",429);
+    snapshot.details.delete(evict[0]);
+  }
+  const entry={pending:true,at:now,data:null,error:null,promise:null};
+  snapshot.details.set(key,entry);
+  const check = () => {
+    if(snapshot.invalid)throw snapshot.invalid;
+    if(snapshot.data!==reference||snapshot.details.get(key)!==entry)throw new PortalError("cache_expired","detail context changed",503);
+  };
+  const guarded={pagedResult:async(...args)=>{
+    check();
+    if(!snapshot.isAdmin&&(await settingsStore.state()).version!==settingsVersion)throw new PortalError("context_changed","settings changed",409);
+    const answer=await portal.pagedResult(...args);
+    check();
+    return answer;
+  }};
+  entry.promise=buildDetailSnapshot(guarded,scopedSnapshot(reference,filters.scope),filters,screen,body)
+    .then(data=>{check();entry.data=data;})
+    .catch(error=>{
+      entry.error=error;
+      if(isPortalAccessDenied(error))cache.deny(error,snapshot);
+    }).finally(()=>{entry.pending=false;entry.at=Date.now();});
+  return entry;
+}
+function pendingDetails(reference, entry) {
+  return {...reference,quality:{...reference.quality,referenceOnly:false,detailsComplete:false,
+    detailsPending:entry.pending,detailsUnavailable:!!entry.error,
+    sources:{...reference.quality.sources,details:{complete:false,reason:entry.pending?"pending":"unavailable"}}}};
+}
+
+async function autoCategory(portal, snap, filters) {
+  const ids=snap.funnels.map(f=>Number(f.id)).filter(id=>!filters.allowedCategories||filters.allowedCategories.has(id));
+  if(ids.length<2)return filters.categoryId;
+  const selection=buildAggregateFilter(snap,{...filters,categoryId:null});
+  if(selection.invalid||selection.empty)return filters.categoryId;
+  selection.filter.categoryId=ids.length===1?ids[0]:{$in:ids};
+  const active=await readDealAggregate(portal,selection,{stageSemanticId:"P"},["categoryId","currency"]);
+  if(!active.complete)return filters.categoryId;
+  const counts=new Map();
+  for(const group of active.groups)counts.set(Number(group.categoryId),(counts.get(Number(group.categoryId))??0)+group.count);
+  return ids.sort((a,b)=>(counts.get(b)??0)-(counts.get(a)??0)||a-b)[0];
 }
 
 // ---- разбор фильтров -------------------------------------------------------
@@ -304,6 +359,7 @@ function dealCard(snap, deal, now = new Date()) {
     stageAge: A.stageAgeDays(deal, snap.stageEnteredAt, now),
     lastDoneAt: activity?.lastDoneAt ?? null,
     lastSubject: activity?.lastSubject ?? "",
+    activityKnown: snap.quality?.activitiesAvailable===true && snap.quality.activityOwnerIds?.includes(deal.id)===true,
     nextAt: activity?.nextAt ?? null,
     nextSubject: activity?.nextSubject ?? "",
     url: dealUrl(deal.id),
@@ -318,10 +374,14 @@ function publicProgress(snapshot) {
 // Не публикуем размеры нефильтрованных служебных выборок или ID чужих воронок.
 function publicQuality(quality) {
   if (!quality) return null;
-  const { sources, notes, ...rest } = quality;
+  const { sources, notes, recentIds, activityOwnerIds, ...rest } = quality;
   return {
     ...rest,
-    notes: rest.detailsComplete ? [] : ["Вспомогательная выборка неполна; детализация и выводы по ней ограничены."],
+    notes: [ ...(rest.detailsComplete ? [] : ["Вспомогательная выборка неполна; детализация и выводы по ней ограничены."]),
+      ...(rest.historyWindowLimited ? ["История до начала окна недоступна; первый вход и длительности могут быть оценочными."] : []),
+      ...(rest.activityDealWindowLimited ? ["Дела считаются по активным и закрытым в выбранном периоде сделкам."] : []),
+      ...(rest.clientLifetimeLimited ? ["История клиента ограничена окном отчёта, это не полный срок жизни клиента."] : []),
+      ...(rest.moneyDetailsUnavailable ? ["Суммы детализации несопоставимы: разные валюты или неизвестная сумма/валюта."] : []) ],
     sources: Object.fromEntries(Object.entries(sources ?? {}).filter(([key]) => !key.startsWith("stages:"))
       .map(([key, value]) => [key, { complete: value.complete, reason: value.reason }])),
   };
@@ -332,7 +392,8 @@ function freshness(snapshot) {
   return {
     builtAt: at ? new Date(at).toISOString() : null,
     ageMs: at ? Date.now() - at : null,
-    detailReady: Boolean(snapshot.data),
+    detailReady: false,
+    detailRefreshMs: DETAIL_TTL_MS,
     building: snapshot.building,
     refreshMs: REFRESH_MS,
     progress: publicProgress(snapshot),
@@ -384,7 +445,7 @@ function aggregateStages(rows, aggregate, currency) {
 }
 function qualityForScreen(snapshot, filters, selected = null) {
   const f = freshness(snapshot);
-  if (selected) { f.quality = publicQuality(selected.quality); f.detailReady = !selected.quality.detailsPending; if (selected !== snapshot.data) f.builtAt = selected === snapshot.reference ? new Date(snapshot.referenceAt).toISOString() : selected.builtAt; }
+  if (selected) { f.quality = publicQuality(selected.quality); f.detailReady = !selected.quality.detailsPending && !selected.quality.detailsUnavailable; f.detailBuiltAt = selected.quality.detailsPending ? null : selected.builtAt; }
   if (f.quality && f.quality.closedSince && filters.range.prevFrom < new Date(f.quality.closedSince)) {
     f.quality.detailsComplete = false;
     f.quality.notes = [...f.quality.notes, "Выбранный или сравнительный период выходит за окно детализации."];
@@ -452,10 +513,10 @@ async function screen01(snap, filters, now, snapshot, aggregate) {
     active: {
       count: open.count,
       sum: open.sum,
-      stuck: snap.quality.detailsPending ? null : signals.find((s) => s.key === "stuck")?.count ?? 0,
+      stuck: (snap.quality.detailsPending||snap.quality.detailsUnavailable||!snap.quality.historyAvailable) ? null : signals.find((s) => s.key === "stuck")?.count ?? 0,
     },
-    attention: snap.quality.detailsPending ? [] : signals,
-    dynamics: snap.quality.detailsPending ? [] : A.dynamics(sales, filters.range, "auto"),
+    attention: snap.quality.detailsPending||snap.quality.detailsUnavailable ? [] : signals.map(signal=>((["no-next","overdue","silent"].includes(signal.key)&&!snap.quality.activitiesAvailable)||(signal.key==="stuck"&&!snap.quality.historyAvailable))?{...signal,count:null,sum:null,dealIds:[]}:signal),
+    dynamics: snap.quality.detailsPending||snap.quality.detailsUnavailable ? [] : A.dynamics(sales, filters.range, "auto"),
     team: team.slice(0, 8),
     funnel,
     outcomes: {
@@ -466,7 +527,7 @@ async function screen01(snap, filters, now, snapshot, aggregate) {
     },
     topDeals: A.sortDealsForList(sales).slice(0, 5).map((d) => dealCard(snap, d, now)),
     // Список «последние сделки» — независимо от периода продаж: свежие по дате создания.
-    recentDeals: A.recentDeals(deals, { limit: 20 }).map((d) => dealCard(snap, d, now)),
+    recentDeals: A.recentDeals(deals.filter(d=>snap.quality.recentIds?.includes(d.id)), { limit: 20 }).map((d) => dealCard(snap, d, now)),
   };
 }
 
@@ -637,7 +698,7 @@ async function screen04(snap, filters, now, snapshot, aggregate) {
     return {
       avg: values.length ? values.reduce((s, v) => s + v, 0) / values.length : null,
       median: values.length ? A.median(values) : null,
-      sample: snap.quality.detailsPending ? null : values.length,
+      sample: snap.quality.detailsPending||snap.quality.detailsUnavailable||!snap.quality.historyAvailable ? null : values.length,
     };
   };
 
@@ -673,8 +734,8 @@ async function screen04(snap, filters, now, snapshot, aggregate) {
     cycle: { success: cycleOf(outcomes.success), fail: cycleOf(outcomes.fail) },
     startedInPeriod: { success: snap.quality.detailsPending ? null : startedInPeriod(outcomes.success), fail: snap.quality.detailsPending ? null : startedInPeriod(outcomes.fail) },
     noMovement: {
-      count: snap.quality.detailsPending ? null : noMovement.length,
-      sum: snap.quality.detailsPending ? null : noMovement.reduce((sum, d) => sum + (Number(d.amount) || 0), 0),
+      count: snap.quality.detailsPending||snap.quality.detailsUnavailable||!snap.quality.historyAvailable ? null : noMovement.length,
+      sum: snap.quality.detailsPending||snap.quality.detailsUnavailable||!snap.quality.historyAvailable ? null : noMovement.reduce((sum, d) => sum + (Number(d.amount) || 0), 0),
     },
     ageBuckets: snap.quality.detailsPending ? [] : ageBuckets,
     historyAvailable: snap.quality.historyAvailable,
@@ -1302,7 +1363,7 @@ export const server = http.createServer(async (req, res) => {
   res.setHeader("Referrer-Policy", "same-origin");
   res.setHeader("Content-Security-Policy", CONTENT_SECURITY_POLICY);
 
-  let identity, snapshot, portal;
+  let identity, snapshot, portal, settingsVersion;
   try {
     if (url.pathname.startsWith("/api/")) {
       const context = await createAuthenticatedPortalContext(req.headers, portalConfig);
@@ -1317,7 +1378,9 @@ export const server = http.createServer(async (req, res) => {
       responseEntries.set(res, snapshot);
       // Несекретный случайный идентификатор представления. При смене сессии,
       // роли, отдела или привязок клиент не должен оставлять прежние данные.
-      const settingsVersion = identity.isAdmin ? "" : (await settingsStore.state()).version;
+      settingsVersion = identity.isAdmin ? "" : (await settingsStore.state()).version;
+      if(snapshot.settingsVersion!==undefined && snapshot.settingsVersion!==settingsVersion)snapshot.details.clear();
+      snapshot.settingsVersion=settingsVersion;
       res.setHeader("X-Pult-Context", snapshot.viewId + ":" + settingsVersion);
       if (snapshot.invalid) {
         const {status, payload} = errorResponse(snapshot.invalid);
@@ -1327,6 +1390,15 @@ export const server = http.createServer(async (req, res) => {
       cache.expireData(snapshot);
       refreshIfDue(snapshot, portal);
     }
+    const contextCurrent = async () => {
+      if(snapshot.invalid)return false;
+      if(identity.isAdmin)return true;
+      const actual=(await settingsStore.state()).version;
+      if(actual===settingsVersion)return true;
+      res.setHeader("X-Pult-Context",snapshot.viewId+":"+actual);
+      sendJson(res,409,{error:"Изменились назначения воронок. Откройте приложение заново.",kind:"context_changed",dataUnavailable:true});
+      return false;
+    };
     if (url.pathname === "/api/health") {
       const snapshotInfo = {
         builtAt: snapshot.at ? new Date(snapshot.at).toISOString() : null,
@@ -1344,6 +1416,7 @@ export const server = http.createServer(async (req, res) => {
               baseUrlPresent: Boolean(BASE),
               portalDomain: DOMAIN || null,
               portalTimeoutMs: PORTAL_TIMEOUT_MS,
+              keyPolicy: identity.keyPolicy,
               snapshot: {
                 ...snapshotInfo,
                 lastError: snapshot.error ? { kind: snapshot.error.kind, code: snapshot.error.code, message: failureText(snapshot.error) } : null,
@@ -1439,10 +1512,10 @@ export const server = http.createServer(async (req, res) => {
           .map((u) => ({ id: u.id, name: u.name }))
           .sort((a, b) => a.name.localeCompare(b.name, "ru")),
         departments: snap.departments.map((d) => ({ id: d.id, name: d.name })),
-        currency: visibleDeals[0]?.currency ?? "RUB",
+        currency: null,
         totals: {
-          deals: snap.quality.detailsPending ? null : visibleDeals.length,
-          active: snap.quality.detailsPending ? null : visibleDeals.filter((d) => d.stageSemanticId === "P").length,
+          deals: null,
+          active: null,
           users: snap.users.length,
         },
       });
@@ -1472,6 +1545,8 @@ export const server = http.createServer(async (req, res) => {
         return;
       }
       const filters = parseFilters(url.searchParams, snap, scope);
+      const rawCategory=url.searchParams.get("categoryId");
+      if(!rawCategory||rawCategory==="auto") filters.categoryId=await autoCategory(portal,snap,filters);
       const requested = filters.categoryId;
       if (requested !== null && scope.mode !== "ADMIN" && !scope.allowed.map(Number).includes(Number(requested))) {
         sendJson(res, 403, { ...noAccessBody(scope), scope: { mode: scope.mode } });
@@ -1497,15 +1572,28 @@ export const server = http.createServer(async (req, res) => {
         return;
       }
       const scoped = scopedSnapshot(snap, scope);
-      const aggregate = screen === "01" || screen === "04"
+      // Агрегаты независимы от медленной выборки и не ждут её.
+      const aggregateScreen=screen==="01"||screen==="04";
+      const detail = ensureDetail(snapshot,portal,snap,filters,screen,{},settingsVersion);
+      const aggregate = aggregateScreen
         ? await loadDealAggregates({ post: async (...args) => {
           if (snapshot.invalid) throw snapshot.invalid;
+          if(!identity.isAdmin&&(await settingsStore.state()).version!==settingsVersion)throw new PortalError("context_changed","settings changed",409);
           const answer = await portal.post(...args);
           if (snapshot.invalid) throw snapshot.invalid;
           return answer;
         } }, scoped, filters) : null;
-      const result = await builder(scoped, filters, now, snapshot, aggregate);
-      result.freshness = qualityForScreen(snapshot, filters, snap);
+      if(!aggregateScreen)await detail.promise;
+      if(snapshot.invalid)throw snapshot.invalid;
+      if(!aggregateScreen&&detail.error){if(!(await contextCurrent())){if(snapshot.invalid)throw snapshot.invalid;return;}throw detail.error;}
+      const detailSnap=detail.data??pendingDetails(scoped,detail);
+      if(!aggregateScreen&&detailSnap.quality.detailsUnavailable){sendJson(res,422,{error:"Не удалось определить достоверную область детализации",kind:"invalid_filter",quality:publicQuality(detailSnap.quality)});return;}
+      const incompatible=detailSnap.quality.moneyDetailsUnavailable===true;
+      const safeDetail=incompatible ? {...scoped,quality:{...detailSnap.quality,detailsUnavailable:true}} : detailSnap;
+      const result = incompatible&&!aggregateScreen ? {...emptyContext(filters),screen,detailMoneyUnavailable:true}
+        : await builder(safeDetail, filters, now, snapshot, aggregate);
+      result.freshness = qualityForScreen(snapshot, filters, incompatible?{...detailSnap,quality:{...detailSnap.quality,detailsUnavailable:true}}:detailSnap);
+      if(!(await contextCurrent())){if(snapshot.invalid)throw snapshot.invalid;return;}
       sendJson(res, 200, result);
       return;
     }
@@ -1536,6 +1624,7 @@ export const server = http.createServer(async (req, res) => {
         managerId,
         departmentId,
         allowedCategories: allowedSet,
+        scope,
       };
       if (
         filters.categoryId !== null &&
@@ -1545,7 +1634,22 @@ export const server = http.createServer(async (req, res) => {
         sendJson(res, 403, noAccessBody(scope));
         return;
       }
-      sendJson(res, 200, { ...dealsPayload(scopedSnapshot(snap, scope), filters, body, new Date()), quality: qualityForScreen(snapshot, filters).quality });
+      if(!detailProfile("drill",body)){sendJson(res,400,{error:"Неизвестный режим детализации"});return;}
+      if(body.categoryId===undefined||body.categoryId===null||body.categoryId==="auto")filters.categoryId=await autoCategory(portal,snap,filters);
+      const detail=ensureDetail(snapshot,portal,snap,filters,"drill",body,settingsVersion);
+      await detail.promise;
+      if(snapshot.invalid)throw snapshot.invalid;
+      if(detail.error){if(!(await contextCurrent())){if(snapshot.invalid)throw snapshot.invalid;return;}throw detail.error;}
+      if(detail.data.quality.detailsUnavailable){sendJson(res,422,{error:"Не удалось определить достоверную область детализации",kind:"invalid_filter",quality:publicQuality(detail.data.quality)});return;}
+      const q=detail.data.quality;
+      if((body.mode==="no-movement"&&!q.historyAvailable)||(body.mode==="attention"&&(["no-next","overdue","silent"].includes(body.signal)&&!q.activitiesAvailable||body.signal==="stuck"&&!q.historyAvailable))){
+        sendJson(res,422,{error:"Источник детализации неполон; список не может подтвердить отсутствие действия или движения.",quality:publicQuality(q)});return;
+      }
+      const result=dealsPayload(detail.data,filters,body,new Date());
+      if(detail.data.quality.moneyDetailsUnavailable)result.sum=null;
+      result.quality=qualityForScreen(snapshot,filters,detail.data).quality;
+      if(!(await contextCurrent())){if(snapshot.invalid)throw snapshot.invalid;return;}
+      sendJson(res,200,result);
       return;
     }
 
@@ -1755,9 +1859,9 @@ export const server = http.createServer(async (req, res) => {
       return;
     }
     if (err instanceof PortalError) {
-      if (isPortalAccessDenied(err) || !isTemporaryPortalFailure(err)) {
+      if (isPortalAccessDenied(err) || ["key_policy","key_scope_policy","no_key"].includes(err.kind)) {
         const rawId = req.headers["x-vibe-user-id"];
-        const userId = typeof rawId === "string" && /^\d+$/.test(rawId) ? Number(rawId) : null;
+        const userId = identity?.userId ?? (typeof rawId === "string" && /^\d+$/.test(rawId) ? Number(rawId) : null);
         cache.deny(err, { userId });
       }
       const {status, payload} = errorResponse(err);

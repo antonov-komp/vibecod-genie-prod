@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { once } from "node:events";
 import { createSessionCache } from "../lib/session-cache.js";
 import { PortalError } from "../lib/portal.js";
-import { buildSnapshot } from "../lib/snapshot.js";
+import { buildSnapshot, buildDetailSnapshot } from "../lib/snapshot.js";
 
 const dummy = { userId: 1, portal: "fixture.example", sessionDigest: "a", isAdmin: false, departmentIds: [2] };
 test("cache: изоляция сотрудников, порталов, сессий и изменений профиля", () => {
@@ -62,13 +62,20 @@ test("cache: лимит и idle TTL аннулируют ссылки на вы�
 });
 
 test("сборщик пробрасывает 401/403 на каждом источнике, включая необязательные", async () => {
+  const now=new Date();
+  const range={from:new Date(now.getTime()-86400000),to:now,prevFrom:new Date(now.getTime()-172800000),prevTo:new Date(now.getTime()-86400000)};
   for (const endpoint of ["/deal-categories", "/statuses/search", "/users", "/departments", "/deals/search", "/stage-history", "/activities/search", "/companies/search"]) {
     for (const status of [401,403]) {
       const read = async path => {
         if (path === endpoint) throw new PortalError("access_denied", "test", status);
-        return { payload: path === "/deal-categories" ? [{id:7}] : [], meta: { hasMore: false } };
+        const rows=path==="/deal-categories"?[{id:7}]:path==="/deals/search"?[{id:1,categoryId:7,stageId:"C7:NEW",stageSemanticId:"P",assignedById:1,companyId:1,createdAt:now.toISOString()}]:[];
+        return {rows,quality:{complete:true,received:rows.length,reason:null}};
       };
-      await assert.rejects(buildSnapshot({ get: read, post: read, pagedResult: async path => ({ rows: (await read(path)).payload, quality: { complete: true, received: 0 } }) }, { logger: {log() {}} }), {status});
+      const run=async()=>{
+        const ref=await buildSnapshot({pagedResult:read},{logger:{log(){}}});
+        return buildDetailSnapshot({pagedResult:read},ref,{categoryId:7,managerId:null,allowedCategories:new Set([7]),range},"01",{}, {now});
+      };
+      await assert.rejects(run(),{status});
     }
   }
 });
@@ -96,13 +103,13 @@ test("HTTP: реальные маршруты под двумя сотрудни
     const token = init.headers.Authorization;
     const userId = token.endsWith("_b") ? 2 : 1;
     const path = url.pathname.slice(3);
-    calls.push({token,path});
+    calls.push({token,path,body:init.body?JSON.parse(init.body):null,query:Object.fromEntries(url.searchParams)});
     if (globalKeyRevoked) return response(null,401,"KEY_INACTIVE");
     if (failures.get(token)?.path === path) {
       const {status,code} = failures.get(token);
       return response(null,status,code);
     }
-    if (path === "/me") return response({type:"oauth_app",portal:env.BITRIX_PORTAL_DOMAIN,currentUser:{bitrixUserId:userId}});
+    if (path === "/me") return response({type:"oauth_app",portal:env.BITRIX_PORTAL_DOMAIN,accessMode:"READONLY",scopes:["crm","user","department"],currentUser:{bitrixUserId:userId}});
     if (path === "/users/me") return response({id:userId,active:true,isAdmin:false,name:"User "+userId,departmentId:[9]});
     if (path === "/deal-categories") return response([{id:7,name:"Same funnel"}]);
     if (path === "/statuses/search") return response([{statusId:"C7:NEW",semantics:"P",name:"New"}]);
@@ -118,11 +125,15 @@ test("HTTP: реальные маршруты под двумя сотрудни
     }
     if (path === "/deals/search") {
       if (gate && token === gate.token) { gate.entered(); await gate.promise; }
-      return response([{id: userId*100, title:"Deal-"+userId, categoryId:7, stageId:"C7:NEW",stageSemanticId:"P",amount:userId*1000, assignedById:userId,companyId:userId,createdAt:date}]);
+      const {filter}=JSON.parse(init.body);
+      assert.equal(filter.categoryId,7);
+      const deal={id:userId*100,title:"Deal-"+userId,categoryId:7,stageId:"C7:NEW",stageSemanticId:"P",amount:userId*1000,assignedById:userId,companyId:userId,createdAt:date,updatedAt:date,currency:"RUB"};
+      const match=(v,condition)=>condition===undefined||(typeof condition==="object"?condition.$in?.includes(v):v===condition);
+      return response(filter.closedAt||!match(deal.stageSemanticId,filter.stageSemanticId)||!match(deal.id,filter.id)||!match(deal.assignedById,filter.assignedById)?[]:[deal]);
     }
-    if (path === "/stage-history") return response([1,2].map(id=>({ownerId:id*100, stageId:"C7:NEW",createdAt:date,categoryId:7})));
-    if (path === "/activities/search") return response([1,2].map(id=>({id,ownerId:id*100,createdAt:date,subject:"private-"+id})));
-    if (path === "/companies/search") return response([1,2].map(id=>({id,title:"Company-"+id})));
+    if(path==="/stage-history"){assert.ok(url.searchParams.has("categoryId")||url.searchParams.has("ownerId"));return response([{ownerId:userId*100,stageId:"C7:NEW",stageSemanticId:"P",createdAt:date,categoryId:7}]);}
+    if(path==="/activities/search"){const {filter}=JSON.parse(init.body);assert.ok(filter.ownerId);return response(filter.completed?[]:[{id:userId,ownerId:userId*100,createdAt:date,subject:"private-"+userId,completed:false}]);}
+    if(path==="/companies/search"){const {filter}=JSON.parse(init.body);assert.ok(filter.id);return response([{id:userId,title:"Company-"+userId}]);}
     throw Error("unexpected endpoint "+path);
   };
   const { server } = await import("../server.js");
@@ -148,9 +159,10 @@ test("HTTP: реальные маршруты под двумя сотрудни
   assert.equal(calls.length,0,"No-session must never contact upstream.");
   const [pa,pb] = await Promise.all([wait(a,p=>p.json.ready),wait(b,p=>p.json.ready)]);
   assert.notEqual(pa.context,pb.context);
+  assert.ok(!calls.some(c=>["/deals/search","/stage-history","/activities/search","/companies/search"].includes(c.path)),"no detail reads before a screen");
   for(const [token,id] of [[a,1],[b,2]]) {
     const meta=await req("/api/meta",token);
-    assert.equal(meta.json.totals.deals,1); assert.equal(meta.json.me.isAdmin,false);
+    assert.equal(meta.json.totals.deals,null); assert.equal(meta.json.me.isAdmin,false);
     const d=await req("/api/deals",token,{body:{mode:"ids",ids:[100,200],categoryId:7}});
     assert.equal(d.status,200); assert.deepEqual(d.json.rows.map(r=>r.id),[id*100]); assert.equal(d.json.sum,id*1000);
     assert.equal((await req("/api/settings",token)).status,403);
@@ -166,6 +178,11 @@ test("HTTP: реальные маршруты под двумя сотрудни
       assert.ok(!JSON.stringify(screen.json).includes("Deal-"+(3-id)));
     }
   }
+  const before=calls.filter(c=>c.token===b&&c.path==="/deals/search").length;
+  await req("/api/screen/12?categoryId=7",b);
+  assert.equal(calls.filter(c=>c.token===b&&c.path==="/deals/search").length,before);
+  await req("/api/screen/12?categoryId=7&managerId=2",b);
+  assert.ok(calls.some(c=>c.token===b&&c.path==="/deals/search"&&c.body.filter.assignedById===2));
   // Aggregate 422 is not a fabricated zero or a fallback to the detail sample.
   failures.set(b,{path:"/deals/aggregate",status:422,code:"AGGREGATION_LIMIT_EXCEEDED"});
   const partial=await req("/api/screen/01?categoryId=7",b);
@@ -175,15 +192,15 @@ test("HTTP: реальные маршруты под двумя сотрудни
   assert.equal(partial.json.aggregateQuality.active.reason,"aggregate_limit");
   failures.delete(b);
   // 503 in a critical source: prior snapshot remains marked stale.
-  failures.set(b,{path:"/deals/search",status:503,code:"BITRIX_UNAVAILABLE"});
+  failures.set(b,{path:"/deal-categories",status:503,code:"BITRIX_UNAVAILABLE"});
   await req("/api/refresh",b,{method:"POST"});
   const transient=await wait(b,p=>!!p.json.warning&&!p.json.building);
   assert.equal(transient.json.ready,true);
-  assert.equal((await req("/api/meta",b)).json.totals.deals,1);
+  assert.equal((await req("/api/meta",b)).json.totals.deals,null);
   failures.delete(b);
   // 403 on optional company lookup must discard the entire previous snapshot.
   failures.set(a,{path:"/companies/search",status:403,code:"BITRIX_ACCESS_DENIED"});
-  await req("/api/refresh",a,{method:"POST"});
+  assert.equal((await req("/api/deals",a,{body:{mode:"ids",ids:[100],categoryId:7}})).status,403);
   await wait(a,p=>p.status===403);
   for(const route of ["/api/meta","/api/me","/api/health","/api/screen/01","/api/plans"]) {
     const denied=await req(route,a); assert.equal(denied.status,403); assert.equal(denied.json.accessRevoked,true); assert.equal(denied.json.totals,undefined);
@@ -193,18 +210,21 @@ test("HTTP: реальные маршруты под двумя сотрудни
   let entered, release;
   const enteredPromise=new Promise(r=>{entered=r;});
   gate={token:a2,entered,promise:new Promise(r=>{release=r;})};
-  const initial=await req("/api/progress",a2);
+  const initial=await wait(a2,p=>p.json.ready);
   assert.notEqual(initial.context,pa.context);
+  const loading=req("/api/screen/01?categoryId=7",a2);
   await enteredPromise;
-  const early = await req("/api/screen/01?categoryId=7",a2);
+  const early=await loading;
   assert.equal(early.status,200);
   assert.equal(early.json.aggregateQuality.complete,true);
   assert.equal(early.json.active.sum,1000);
   assert.equal(early.json.freshness.quality.detailsPending,true);
-  assert.equal((await req("/api/screen/05?categoryId=7",a2)).status,202);
+  assert.equal((await req("/api/meta",a2)).json.totals.deals,null);
+  const blockedDetail=req("/api/screen/09?categoryId=7",a2);
   failures.set(a2,{path:"/me",status:401,code:"SESSION_REQUIRED"});
   assert.equal((await req("/api/meta",a2)).status,401);
   release(); gate=null;
+  assert.equal((await blockedDetail).status,401);
   failures.delete(a2);
   await new Promise(r=>setTimeout(r,25));
   assert.equal((await req("/api/meta",a2)).status,401,"late build may not restore data");
