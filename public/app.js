@@ -51,6 +51,7 @@ const state = {
   tickerTimer: null,
   tickerIndex: 0,
   sessionLost: false,
+  contextId: null,
   skippedFor: null,
   managerCardId: null,
   me: null,
@@ -159,7 +160,10 @@ function queryString() {
   return p;
 }
 
+const unavailableResult = () => ({ res: { ok: false, status: 401 }, json: null, unauthorized: true });
+
 async function api(path, options = {}) {
+  if (state.sessionLost) return unavailableResult();
   let res;
   try {
     res = await fetch(path, {
@@ -168,22 +172,46 @@ async function api(path, options = {}) {
       headers: { Accept: "application/json", ...(options.headers ?? {}) },
     });
   } catch {
-    // Сеть недоступна — это не истечение сессии, отдельный случай.
+    if (state.sessionLost) return unavailableResult();
+    if (state.data) showState("Временный сбой сети. Показан последний снимок.", "error");
+    checkStaleAge();
     return { res: { ok: false, status: 0 }, json: null, networkError: true };
   }
   const type = res.headers.get("content-type") ?? "";
   const isJson = type.includes("application/json");
-  let json = null;
-  if (isJson) {
-    json = await res.json().catch(() => null);
-  } else {
-    await res.text().catch(() => "");
+  const json = isJson ? await res.json().catch(() => null) : null;
+  if (state.sessionLost) return unavailableResult();
+  const contextId = res.headers.get("x-pult-context");
+  if (contextId) {
+    if (state.contextId && state.contextId !== contextId) {
+      markSessionLost("Пользователь, сессия или настройки доступа изменились. Откройте приложение заново.");
+      return unavailableResult();
+    }
+    state.contextId = contextId;
   }
-  // Шлюз платформы на истёкшей сессии отдаёт страницу входа (HTML), а не JSON.
-  // Это единственный признак, отличающий «сессия кончилась» от ошибки приложения.
-  const sessionLost = !isJson || res.status === 401;
-  if (sessionLost) markSessionLost();
-  return { res, json, unauthorized: sessionLost };
+  // HTML может быть страницей входа, а 401/403 без JSON — ответом шлюза.
+  // Локальный admin_only не отменяет права на CRM.
+  if (res.status === 401 || (res.status === 403 && json?.kind !== "admin_only") ||
+      json?.accessRevoked || (!isJson && res.status < 500)) {
+    markSessionLost(json?.error || "Сессия недействительна или доступ закрыт. Откройте приложение заново.");
+    return unavailableResult();
+  }
+  if (json?.dataUnavailable || (!json && res.status < 500) ||
+      (res.status >= 500 && !json?.temporary && !(res.status >= 502 && !isJson))) {
+    markSessionLost(json?.error || "Данные недоступны. Обновите страницу.");
+    return unavailableResult();
+  }
+  if (!res.ok && (json?.temporary || res.status >= 502 || res.status === 429)) {
+    if (state.data) showState((json?.error || "Временный сбой портала.") + " Показан последний снимок.", "error");
+    checkStaleAge();
+  }
+  return state.sessionLost ? unavailableResult() : { res, json, unauthorized: false };
+}
+
+function checkStaleAge() {
+  if (state.data && (!state.lastBuiltAt || Date.now() - Date.parse(state.lastBuiltAt) >= 15 * 60_000)) {
+    markSessionLost("Снимок устарел. Данные скрыты до успешного обновления. Обновите страницу.");
+  }
 }
 
 function stopAutoSync() {
@@ -201,33 +229,53 @@ function stopAutoSync() {
   }
 }
 
-// Сессию платформы держит шлюз, а не приложение. Когда она кончилась, честнее
-// показать это и остановить обновление, чем тихо оставить вчерашние цифры.
-function markSessionLost() {
+// При отказе очищаем не только основной экран, но все представления CRM.
+// До повторного открытия страницы результаты уже начатых запросов игнорируются.
+function markSessionLost(reason) {
   if (state.sessionLost) return;
   state.sessionLost = true;
+  state.lossReason = reason;
+  state.requestId += 1;
+  state.data = state.meta = state.me = state.settings = null;
+  state.lastBuiltAt = state.freshness = state.lastProgress = null;
+  state.managerCardId = null;
+  state.filters.categoryId = "auto";
+  state.filters.managerId = state.filters.departmentId = "all";
+  state.loading = false;
   stopPolling();
   stopAutoSync();
-
+  setFiltersLocked(true);
+  for (const id of ["fFunnel", "fDept", "fManager", "modalRoot", "drawerBody", "drawerTitle", "drawerSum", "drawerKicker", "accountChip"]) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = "";
+  }
+  drawer.hidden = true;
+  const account = $("#accountChip");
+  if (account) account.hidden = true;
+  for (const id of ["fRefresh", "fSettings"]) {
+    const el = document.getElementById(id);
+    if (el) el.disabled = true;
+  }
+  nav.querySelectorAll("button").forEach(el => { el.disabled = true; });
   const line = $("#sessionLine");
   if (line) line.hidden = false;
-
+  const sessionText = $("#sessionText");
+  if (sessionText) sessionText.textContent = reason;
   const chip = $("#freshChip");
   if (chip) {
     chip.dataset.lost = "true";
     chip.dataset.building = "false";
     chip.dataset.stale = "true";
-    chip.textContent = "сессия истекла";
-    chip.title = "Платформа больше не пропускает запросы: войдите снова и обновите страницу.";
+    chip.textContent = "нет данных";
+    chip.title = reason;
   }
-
   const ticker = $("#snapTicker");
   if (ticker) {
     ticker.dataset.mode = "lost";
-    ticker.textContent = "данные не обновляются";
+    ticker.textContent = "данные скрыты";
   }
-
-  showState("Сессия истекла: цифры заморожены на последнем снимке. Войдите снова — обновление продолжится.", "error");
+  view.innerHTML = '<div class="access-blocked"><h2>Данные недоступны</h2><p>' + esc(reason) + '</p></div>';
+  showState(reason, "error");
 }
 
 async function loadMeta() {
@@ -240,8 +288,7 @@ async function loadMeta() {
     return false;
   }
   if (json.scope?.mode === "NONE") {
-    state.meta = null;
-    renderNoAccess(json.me, json.scope);
+    markSessionLost("Нет доступа к назначенным воронкам. Обратитесь к администратору.");
     return false;
   }
   state.meta = json;
@@ -327,6 +374,7 @@ async function loadScreen({ silent = false } = {}) {
 }
 
 function showState(text, tone) {
+  if (state.sessionLost && text !== state.lossReason) return;
   if (!text) {
     stateLine.hidden = true;
     stateLine.textContent = "";
@@ -379,6 +427,7 @@ function renderFilters() {
 }
 
 function renderMetaError(message) {
+  if (state.sessionLost) return;
   view.innerHTML = `
     <div class="panel">
       <div class="empty-block">
@@ -416,6 +465,7 @@ function elapsedLabel(startedAt) {
 const STEP_STATUS_MARK = { pending: "·", running: "▸", done: "✓", failed: "✕" };
 
 function renderLoader(progress, warning, kind) {
+  if (state.sessionLost) return;
   const steps = progress?.steps ?? [];
   const total = steps.length || 1;
   const done = steps.filter((s) => s.status === "done").length;
@@ -494,6 +544,7 @@ function renderLoader(progress, warning, kind) {
 }
 
 function updateChip(freshnessInfo) {
+  if (state.sessionLost) return;
   const chip = $("#freshChip");
   if (!chip) return;
   if (state.sessionLost) return;
@@ -576,11 +627,13 @@ function renderTicker() {
 // Снимок пересобирается на сервере сам. Клиент следит за временем сборки и
 // перерисовывает текущий экран, как только появился новый снимок, — без перезагрузки страницы.
 function startAutoSync() {
+  if (state.sessionLost) return;
   if (state.autoSyncTimer) return;
   state.autoSyncTimer = setInterval(syncTick, 25_000);
   state.tickerTimer = setInterval(renderTicker, 6000);
   state.chipTimer = setInterval(() => {
-    if (!state.freshness?.builtAt) return;
+    checkStaleAge();
+    if (state.sessionLost || !state.freshness?.builtAt) return;
     updateChip({
       builtAt: state.freshness.builtAt,
       ageMs: Date.now() - new Date(state.freshness.builtAt).getTime(),
@@ -597,6 +650,9 @@ async function syncTick() {
   const { json } = await api("/api/progress");
   if (state.sessionLost) return;
   if (!json) return;
+  if (json.warning) showState(json.warning + (json.ready ? " Показан последний снимок." : ""), "error");
+  checkStaleAge();
+  if (state.sessionLost) return;
   const builtAt = json.builtAt ?? null;
   updateChip({
     builtAt,
@@ -629,6 +685,7 @@ async function refreshNow() {
     while (Date.now() - startedAt < 180_000) {
       await new Promise((resolve) => setTimeout(resolve, 2000));
       const { json: progress } = await api("/api/progress");
+      if (state.sessionLost) return;
       if (!progress) continue;
       updateChip({
         builtAt: progress.builtAt,
@@ -648,7 +705,7 @@ async function refreshNow() {
     }
     if (await loadMeta()) await loadScreen({ silent: true });
   } finally {
-    button.disabled = false;
+    button.disabled = state.sessionLost;
     button.textContent = previousText;
   }
 }
@@ -691,10 +748,11 @@ async function pollProgress() {
     if (json.warning && !json.building) stopPolling();
   };
   await tick();
-  if (!progressTimer) progressTimer = setInterval(tick, 1200);
+  if (!state.sessionLost && !progressTimer) progressTimer = setInterval(tick, 1200);
 }
 
 function setScreen(id) {
+  if (state.sessionLost) return;
   const screen = SCREENS.find((s) => s.id === id) ?? SCREENS[0];
   state.screen = screen.id;
   $("#screenNum").textContent = screen.id;
@@ -1994,6 +2052,7 @@ function screen12(data) {
 
 // ---------- рендер ----------
 function renderScreen() {
+  if (state.sessionLost) return;
   const data = state.data;
   if (!data) return;
   updateChip(data.freshness);
@@ -2127,6 +2186,7 @@ function filterBody() {
 }
 
 async function openDeals(body, title) {
+  if (state.sessionLost) return;
   drawer.hidden = false;
   $("#drawerKicker").textContent = "Drill-down";
   $("#drawerTitle").textContent = title || "Сделки";
@@ -2137,6 +2197,7 @@ async function openDeals(body, title) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ ...filterBody(), ...body }),
   });
+  if (state.sessionLost) return;
   if (!res.ok) {
     $("#drawerBody").innerHTML = `<div class="deal-detail"><div class="muted-note">${esc(json?.error || "Не удалось получить сделки")}</div></div>`;
     return;
@@ -2171,11 +2232,13 @@ async function openDeals(body, title) {
 }
 
 async function openDealDetail(id) {
+  if (state.sessionLost) return;
   const { res, json } = await api("/api/deals", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ ...filterBody(), mode: "ids", ids: [Number(id)] }),
   });
+  if (state.sessionLost) return;
   const deal = json?.rows?.[0];
   drawer.hidden = false;
   $("#drawerKicker").textContent = "Сделка";
@@ -2232,11 +2295,13 @@ function showAdminOnly(message) {
 }
 
 async function openSettingsManager() {
+  if (state.sessionLost) return;
   if (!state.me?.user?.isAdmin) {
     showAdminOnly("Режим доступен только администратору");
     return;
   }
   const { res, json } = await api("/api/settings");
+  if (state.sessionLost) return;
   if (res.status === 202) {
     // Справочники воронок, отделов и сотрудников появляются вместе с первым снимком.
     // Не гоним человека прочь: ждём готовность прямо в окне настроек.
@@ -2679,6 +2744,7 @@ function renderSettingsModal() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ bindings: state.settings.draft, version: state.settings.version }),
     });
+    if (state.sessionLost) return;
     if (!res.ok) {
       button.disabled = false;
       button.textContent = "Сохранить";
@@ -2703,6 +2769,7 @@ function renderSettingsModal() {
 
 // ---------- модал плана ----------
 function openPlanModal() {
+  if (state.sessionLost) return;
   const currency = state.meta?.currency ?? "RUB";
   const today = new Date();
   const first = new Date(today.getFullYear(), today.getMonth(), 1);
@@ -3174,8 +3241,10 @@ async function init() {
   syncOpenTabLink();
   updatePeriodTrigger();
   const { json } = await api("/api/progress");
+  if (state.sessionLost) return;
   state.lastProgress = json?.progress ?? null;
   const me = await loadMe();
+  if (state.sessionLost) return;
   if (me?.snapshotReady && me.scope?.mode === "NONE") {
     renderNoAccess(me.user, me.scope);
     return;
@@ -3200,4 +3269,5 @@ async function init() {
   }
 }
 
+window.addEventListener("pageshow", event => { if (event.persisted) location.reload(); });
 void init();

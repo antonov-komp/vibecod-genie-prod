@@ -1,0 +1,190 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { once } from "node:events";
+import { createSessionCache } from "../lib/session-cache.js";
+import { PortalError } from "../lib/portal.js";
+import { buildSnapshot } from "../lib/snapshot.js";
+
+const dummy = { userId: 1, portal: "fixture.example", sessionDigest: "a", isAdmin: false, departmentIds: [2] };
+test("cache: изоляция сотрудников, порталов, сессий и изменений профиля", () => {
+  const cache = createSessionCache({ freshProgress: () => ({}) });
+  const a = cache.acquire(dummy);
+  a.data = { secret: 1 };
+  for (const other of [
+    { ...dummy, userId: 2 }, { ...dummy, sessionDigest: "b" }, { ...dummy, portal: "other.example" },
+  ]) assert.equal(cache.acquire(other).data, null);
+  assert.equal(cache.acquire(dummy), a);
+  const b = cache.acquire({ ...dummy, departmentIds: [3] });
+  assert.equal(a.data, null);
+  assert.equal(b.data, null);
+  assert.ok(a.invalid);
+});
+
+test("cache: временная ошибка сохраняет данные только в пределах TTL, постоянная очищает", () => {
+  let time = 100;
+  const cache = createSessionCache({ freshProgress: () => ({}), now: () => time, maxStaleMs: 50 });
+  const a = cache.acquire(dummy);
+  a.data = { deals: [1] }; a.at = time;
+  cache.failed(a, new PortalError("timeout", "timeout"));
+  assert.ok(a.data);
+  time += 50;
+  cache.expireData(a);
+  assert.equal(a.data, null);
+  a.data = { deals: [2] }; a.at = time;
+  cache.failed(a, new PortalError("protocol_error", "invalid", 502));
+  assert.equal(a.data, null);
+});
+
+test("cache: ключ отозван — все записи инвалидированы, отказ сотруднику — только его", () => {
+  const cache = createSessionCache({ freshProgress: () => ({}) });
+  const a = cache.acquire(dummy), a2 = cache.acquire({ ...dummy, sessionDigest: "b" });
+  const b = cache.acquire({ ...dummy, userId: 2 });
+  for (const e of [a,a2,b]) e.data = { deals: [1] };
+  cache.deny(new PortalError("access_denied", "deny", 403), dummy);
+  assert.equal(a.data, null); assert.equal(a2.data, null); assert.ok(b.data);
+  cache.deny(new PortalError("denied", "revoked", 401, { code: "KEY_INACTIVE" }), dummy);
+  assert.equal(b.data, null); assert.equal(b.invalid.status, 401);
+});
+
+test("cache: лимит и idle TTL аннулируют ссылки на вытеснённые записи", () => {
+  let time = 100;
+  const cache = createSessionCache({ freshProgress: () => ({}), now: () => time, maxEntries: 1, idleMs: 20 });
+  const a = cache.acquire(dummy); a.data = {};
+  time++;
+  const b = cache.acquire({ ...dummy, userId: 2 });
+  assert.ok(a.invalid); assert.equal(a.data, null);
+  time += 20;
+  assert.notEqual(cache.acquire({ ...dummy, userId: 2 }), b);
+  assert.ok(b.invalid);
+});
+
+test("сборщик пробрасывает 401/403 на каждом источнике, включая необязательные", async () => {
+  for (const endpoint of ["/deal-categories", "/statuses/search", "/users", "/departments", "/deals/search", "/stage-history", "/activities/search", "/companies/search"]) {
+    for (const status of [401,403]) {
+      const read = async path => {
+        if (path === endpoint) throw new PortalError("access_denied", "test", status);
+        return { payload: [], meta: { hasMore: false } };
+      };
+      await assert.rejects(buildSnapshot({ get: read, post: read, paged: async path => (await read(path)).payload }, { logger: {log() {}} }), {status});
+    }
+  }
+});
+
+test("HTTP: реальные маршруты под двумя сотрудниками, поздняя сборка, временный сбой и отзыв ключа", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "pult-session-test-"));
+  const oldFetch = globalThis.fetch;
+  const env = { DATA_DIR: dir, VIBE_APP_KEY: "vibe_app_fixture", VIBE_API_BASE_URL: "https://vibecode.bitrix24.tech/v1", BITRIX_PORTAL_DOMAIN: "fixture.example", PULT_LOCAL_ADMIN: "1", PULT_ADMIN_IDS: "1" };
+  const date = new Date().toISOString();
+  const plan = { metric:"REVENUE", periodType:"MONTH", periodFrom:date.slice(0,8)+"01", periodTo:date.slice(0,10), status:"ACTIVE" };
+  await writeFile(join(dir,"settings.json"), JSON.stringify({version:1,bindings:[1,2].map(targetId => ({targetId,targetType:"USER",categoryId:7}))}));
+  await writeFile(join(dir,"plans.json"), JSON.stringify({plans:[
+    {...plan,id:1,scopeType:"FUNNEL",scopeId:"7",target:100},
+    {...plan,id:2,scopeType:"MANAGER",scopeId:"2",target:987654321},
+  ]}));
+  Object.assign(process.env, env);
+  const calls = [];
+  const failures = new Map();
+  let gate = null;
+  let globalKeyRevoked = false;
+  const response = (data, status=200, code) => new Response(JSON.stringify(status === 200 ? {success:true,data,meta:{hasMore:false}} : {success:false,error:{code}}), {status,headers:{"content-type":"application/json"}});
+  globalThis.fetch = async (url, init) => {
+    assert.equal(url.origin, "https://vibecode.bitrix24.tech");
+    assert.equal(init.headers["X-Api-Key"], env.VIBE_APP_KEY);
+    const token = init.headers.Authorization;
+    const userId = token.endsWith("_b") ? 2 : 1;
+    const path = url.pathname.slice(3);
+    calls.push({token,path});
+    if (globalKeyRevoked) return response(null,401,"KEY_INACTIVE");
+    if (failures.get(token)?.path === path) {
+      const {status,code} = failures.get(token);
+      return response(null,status,code);
+    }
+    if (path === "/me") return response({type:"oauth_app",portal:env.BITRIX_PORTAL_DOMAIN,currentUser:{bitrixUserId:userId}});
+    if (path === "/users/me") return response({id:userId,active:true,isAdmin:false,name:"User "+userId,departmentId:[9]});
+    if (path === "/deal-categories") return response([{id:7,name:"Same funnel"}]);
+    if (path === "/statuses/search") return response([{statusId:"C7:NEW",semantics:"P",name:"New"}]);
+    if (path === "/users") return response([{id:1,name:"A"},{id:2,name:"B"}]);
+    if (path === "/departments") return response([{id:9,name:"Sales"}]);
+    if (path === "/deals/search") {
+      if (gate && token === gate.token) { gate.entered(); await gate.promise; }
+      return response([{id: userId*100, title:"Deal-"+userId, categoryId:7, stageId:"C7:NEW",stageSemanticId:"P",amount:userId*1000, assignedById:userId,companyId:userId,createdAt:date}]);
+    }
+    if (path === "/stage-history") return response([1,2].map(id=>({ownerId:id*100, stageId:"C7:NEW",createdAt:date,categoryId:7})));
+    if (path === "/activities/search") return response([1,2].map(id=>({id,ownerId:id*100,createdAt:date,subject:"private-"+id})));
+    if (path === "/companies/search") return response([1,2].map(id=>({id,title:"Company-"+id})));
+    throw Error("unexpected endpoint "+path);
+  };
+  const { server } = await import("../server.js");
+  t.after(async () => { server.close(); server.closeAllConnections(); globalThis.fetch=oldFetch; await rm(dir,{recursive:true,force:true}); });
+  server.listen(0,"127.0.0.1"); await once(server,"listening");
+  const base = "http://127.0.0.1:"+server.address().port;
+  const a="Bearer vibe_session_a", b="Bearer vibe_session_b", a2="Bearer vibe_session_anew";
+  const req = async (route, token, {body,method}={}) => {
+    const res=await oldFetch(base+route,{method:method??(body?"POST":"GET"),headers:{...(token?{"X-Vibe-Authorization":token,"X-Vibe-User-Id":token.endsWith("_b")?"2":"1","X-Vibe-User-Role":"ADMIN"}:{}),...(body?{"Content-Type":"application/json"}:{})},...(body?{body:JSON.stringify(body)}:{})});
+    const json=await res.json();
+    assert.equal(res.headers.get("cache-control"),"no-store");
+    assert.ok(!JSON.stringify(json).includes("vibe_session_"));
+    assert.ok(!JSON.stringify(json).includes("vibe_app_"));
+    return {status:res.status,json,context:res.headers.get("x-pult-context")};
+  };
+  const wait = async (token, predicate) => {
+    for(let i=0;i<100;i++){ const p=await req("/api/progress",token); if(predicate(p)) return p; await new Promise(r=>setTimeout(r,10)); }
+    assert.fail("progress timeout");
+  };
+  for(const route of ["/api/meta","/api/me","/api/health","/api/progress","/api/screen/01","/api/plans","/api/settings","/api/deals","/api/refresh"]) {
+    assert.equal((await req(route,null)).status,401,route);
+  }
+  assert.equal(calls.length,0,"No-session must never contact upstream.");
+  const [pa,pb] = await Promise.all([wait(a,p=>p.json.ready),wait(b,p=>p.json.ready)]);
+  assert.notEqual(pa.context,pb.context);
+  for(const [token,id] of [[a,1],[b,2]]) {
+    const meta=await req("/api/meta",token);
+    assert.equal(meta.json.totals.deals,1); assert.equal(meta.json.me.isAdmin,false);
+    const d=await req("/api/deals",token,{body:{mode:"ids",ids:[100,200],categoryId:7}});
+    assert.equal(d.status,200); assert.deepEqual(d.json.rows.map(r=>r.id),[id*100]); assert.equal(d.json.sum,id*1000);
+    assert.equal((await req("/api/settings",token)).status,403);
+    assert.deepEqual((await req("/api/plans",token)).json.plans.map(p=>p.id),[1]);
+    for(let n=1;n<=12;n++) {
+      const screen=await req("/api/screen/"+String(n).padStart(2,"0")+"?categoryId=7",token);
+      assert.equal(screen.status,200,"screen "+n);
+      assert.ok(!JSON.stringify(screen.json).includes("987654321"));
+      assert.ok(!JSON.stringify(screen.json).includes("Deal-"+(3-id)));
+    }
+  }
+  // 503 in a critical source: prior snapshot remains marked stale.
+  failures.set(b,{path:"/deals/search",status:503,code:"BITRIX_UNAVAILABLE"});
+  await req("/api/refresh",b,{method:"POST"});
+  const transient=await wait(b,p=>!!p.json.warning&&!p.json.building);
+  assert.equal(transient.json.ready,true);
+  assert.equal((await req("/api/meta",b)).json.totals.deals,1);
+  failures.delete(b);
+  // 403 on optional company lookup must discard the entire previous snapshot.
+  failures.set(a,{path:"/companies/search",status:403,code:"BITRIX_ACCESS_DENIED"});
+  await req("/api/refresh",a,{method:"POST"});
+  await wait(a,p=>p.status===403);
+  for(const route of ["/api/meta","/api/me","/api/health","/api/screen/01","/api/plans"]) {
+    const denied=await req(route,a); assert.equal(denied.status,403); assert.equal(denied.json.accessRevoked,true); assert.equal(denied.json.totals,undefined);
+  }
+  assert.equal((await req("/api/meta",b)).status,200);
+  // New session has own cache. Revoke while an upstream response is in flight.
+  let entered, release;
+  const enteredPromise=new Promise(r=>{entered=r;});
+  gate={token:a2,entered,promise:new Promise(r=>{release=r;})};
+  const initial=await req("/api/progress",a2);
+  assert.notEqual(initial.context,pa.context);
+  await enteredPromise;
+  failures.set(a2,{path:"/me",status:401,code:"SESSION_REQUIRED"});
+  assert.equal((await req("/api/meta",a2)).status,401);
+  release(); gate=null;
+  failures.delete(a2);
+  await new Promise(r=>setTimeout(r,25));
+  assert.equal((await req("/api/meta",a2)).status,401,"late build may not restore data");
+  // Revocation of app key invalidates all sessions even if later /me succeeds.
+  globalKeyRevoked=true;
+  assert.equal((await req("/api/progress",a)).status,401);
+  globalKeyRevoked=false;
+  assert.equal((await req("/api/meta",b)).status,401);
+});

@@ -6,6 +6,6 @@
   "description": "Пульт РОПа — дашборд продаж поверх Bitrix24",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test test/analytics.test.js test/access.test.js test/screens.test.js test/portal.test.js test/snapshot.test.js test/server-imports.test.js test/calendar.test.js test/settings.test.js test/portal-auth.test.js"
+    "test": "node --test test/analytics.test.js test/access.test.js test/screens.test.js test/portal.test.js test/snapshot.test.js test/server-imports.test.js test/calendar.test.js test/settings.test.js test/portal-auth.test.js test/session-runtime.test.js test/session-ui.test.js"
   }
 }

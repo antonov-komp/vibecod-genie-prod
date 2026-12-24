@@ -98,7 +98,7 @@ test("verifyPortalIdentity сверяет оба профиля и не возв
   const s = sessionFromHeaders(headers());
   const value = await mockFetch(async (url) => url.pathname === "/v1/me" ? json(200, me()) : json(200, profile()),
     () => verifyPortalIdentity(client(), s, { expectedPortal: "company.example" }));
-  assert.deepEqual(value, { userId: 42, portal: "company.example", isAdmin: false, name: "Test User", sessionDigest: s.sessionDigest });
+  assert.deepEqual(value, { userId: 42, portal: "company.example", isAdmin: false, name: "Test User", departmentIds: [], sessionDigest: s.sessionDigest });
   assert.ok(!JSON.stringify(value).includes(SESSION_A));
   assert.ok(!JSON.stringify(value).includes(APP));
 });

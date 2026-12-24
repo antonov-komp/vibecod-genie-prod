@@ -16,23 +16,25 @@ import {
 } from "./lib/access.js";
 import { loadEnvUpwards } from "./lib/env.js";
 import { createPlanStore, PlanError } from "./lib/plans.js";
-import { createPortalClient, PortalError } from "./lib/portal.js";
+import { PortalError, isPortalAccessDenied } from "./lib/portal.js";
+import { createAuthenticatedPortalContext, VIBE_API_BASE_URL } from "./lib/portal-auth.js";
+import { accessStatus, createSessionCache, isTemporaryPortalFailure } from "./lib/session-cache.js";
 import { createSettingsStore, SettingsConflict } from "./lib/settings.js";
 import { buildSnapshot, SNAPSHOT_STEPS } from "./lib/snapshot.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-const KEY_FROM_ENVIRONMENT = Boolean(process.env.BITRIX_API_KEY);
-const ENV_FILE = loadEnvUpwards(__dirname);
+loadEnvUpwards(__dirname);
 
 const PORT = process.env.PORT || 3000;
-const BASE = process.env.BITRIX_API_BASE_URL || "";
-const KEY = process.env.BITRIX_API_KEY || "";
+const BASE = process.env.VIBE_API_BASE_URL || VIBE_API_BASE_URL;
+const KEY = process.env.VIBE_APP_KEY || "";
 const DOMAIN = process.env.BITRIX_PORTAL_DOMAIN || "";
 const PUBLIC_DIR = path.join(__dirname, "public");
 const DATA_DIR = process.env.DATA_DIR || (existsSync("/data") ? "/data" : path.join(__dirname, "data"));
 const PORTAL_TIMEOUT_MS = Number(process.env.PORTAL_TIMEOUT_MS || 180_000);
-const REFRESH_MS = Number(process.env.REFRESH_MS || 5 * 60_000);
+const REFRESH_MS = Math.max(1000, Number(process.env.REFRESH_MS) || 5 * 60_000);
+const RETRY_MS = 30_000;
 
 // Кто имеет право открывать приложение в iframe: платформа Вайбкода и сам портал.
 // Широкий `*` отключает защиту от clickjacking, поэтому origin'ы перечислены явно.
@@ -48,49 +50,16 @@ const CONTENT_SECURITY_POLICY =
   "img-src 'self' data:; connect-src 'self'; " +
   `frame-ancestors ${FRAME_ANCESTORS}; base-uri 'none'; form-action 'self'`;
 
-// Аварийный список администраторов Пульта: платформенная роль ADMIN остаётся
-// главной, но владельцу портала можно выдать доступ явно, без смены роли.
-const ADMIN_ALLOWLIST = new Set(
-  String(process.env.PULT_ADMIN_IDS || "")
-    .split(/[,\s]+/)
-    .map((v) => v.trim())
-    .filter((v) => /^\d+$/.test(v))
-    .map(Number),
-);
-if (ADMIN_ALLOWLIST.size) console.log(`[pult] admin allowlist: ${[...ADMIN_ALLOWLIST].join(", ")}`);
-
-console.log(
-  KEY
-    ? `portal key loaded from ${KEY_FROM_ENVIRONMENT ? "the environment" : ENV_FILE}`
-    : `NO portal key: ${ENV_FILE ? `${ENV_FILE} has no BITRIX_API_KEY` : "no .env found and none in the environment"}` +
-        " — /api/* will report the missing key until it appears",
-);
-console.log(`[pult] data dir: ${DATA_DIR}`);
-
-const portal = createPortalClient({ baseUrl: BASE, key: KEY, timeoutMs: PORTAL_TIMEOUT_MS });
+// Единственный источник роли — проверенный профиль сотрудника в Bitrix24.
 const planStore = createPlanStore({ dataDir: DATA_DIR });
 const settingsStore = createSettingsStore({ dataDir: DATA_DIR });
-
-// Права ключа видны только на платформенной карточке ключа (/me), не в портале.
-// Пишем их в лог и отдаём в /api/health — по ним сразу понятно, чего не хватает.
-const keyInfo = { scopes: null, portal: null, checkedAt: null, error: null };
-async function probeKey() {
-  if (!KEY || !BASE) return;
-  try {
-    const answer = await portal.get("/me");
-    const payload = answer.payload ?? {};
-    keyInfo.scopes = Array.isArray(payload.scopes) ? payload.scopes : (payload.scopes ?? null);
-    keyInfo.portal = payload.portal ?? null;
-    keyInfo.checkedAt = new Date().toISOString();
-    keyInfo.error = null;
-    console.log(`[pult] key card: portal=${keyInfo.portal ?? "?"} scopes=${JSON.stringify(keyInfo.scopes)}`);
-  } catch (err) {
-    keyInfo.error = err?.code ?? err?.kind ?? "error";
-    console.log(`[pult] key card unavailable: ${keyInfo.error} ${err?.message ?? ""}`);
-  }
-}
+const portalConfig = { appKey: KEY, baseUrl: BASE, expectedPortal: DOMAIN || undefined, timeoutMs: PORTAL_TIMEOUT_MS };
 
 const TEXT_BY_KIND = {
+  session_required: "Откройте приложение в Битрикс24: действующая сессия сотрудника не получена.",
+  session_mismatch: "Сессия не соответствует сотруднику или порталу. Откройте приложение заново.",
+  cache_expired: "Снимок больше не актуален. Обновите страницу.",
+  protocol_error: "Портал вернул неожиданный ответ. Данные скрыты до успешного обновления.",
   no_key: "Приложение запущено без ключа приложения — данные портала недоступны.",
   timeout: "Портал отвечает дольше обычного, данные ещё не обновились. Он под нагрузкой — попробуйте через несколько минут.",
   unreachable: "Не удалось связаться с порталом. Похоже на временный сбой сети.",
@@ -108,7 +77,6 @@ const TEXT_BY_KIND = {
 
 function failureText(error) {
   if (!error) return null;
-  if (error.userMessage) return error.userMessage;
   if (error.kind === "scope_denied" && error.scope) return `Ключу приложения не хватает права «${error.scope}».`;
   return TEXT_BY_KIND[error.kind] || TEXT_BY_KIND.portal_error;
 }
@@ -123,25 +91,28 @@ function freshProgress() {
   };
 }
 
-const snapshot = {
-  data: null,
-  at: 0,
-  error: null,
-  building: false,
-  lastDurationMs: null,
-  progress: freshProgress(),
-};
-let lastForcedRefreshAt = 0;
+const cache = createSessionCache({ freshProgress });
+const responseEntries = new WeakMap();
 
-async function refresh() {
-  if (snapshot.building) return;
+async function refresh(snapshot, portal) {
+  if (snapshot.building || snapshot.invalid) return;
   snapshot.building = true;
   snapshot.progress = freshProgress();
   snapshot.progress.startedAt = new Date().toISOString();
   const startedAt = Date.now();
+  snapshot.lastAttemptAt = startedAt;
   try {
-    snapshot.data = await buildSnapshot(portal, {
+    // Отозванная/вытесненная запись не должна продолжать сборку или публиковать
+    // запоздалый результат. Проверяем и между отдельными операциями.
+    const guarded = Object.fromEntries(["get", "post", "paged", "raw"].map(method => [method, async (...args) => {
+      if (snapshot.invalid) throw snapshot.invalid;
+      const result = await portal[method](...args);
+      if (snapshot.invalid) throw snapshot.invalid;
+      return result;
+    }]));
+    const data = await buildSnapshot(guarded, {
       onProgress: (key, detail) => {
+        if (snapshot.invalid) return;
         const index = snapshot.progress.steps.findIndex((step) => step.key === key);
         if (index < 0) return;
         snapshot.progress.steps.forEach((step, i) => {
@@ -153,33 +124,36 @@ async function refresh() {
         snapshot.progress.current = detail ? null : key;
       },
     });
+    if (snapshot.invalid) return;
+    snapshot.data = data;
     snapshot.at = Date.now();
     snapshot.error = null;
     snapshot.lastDurationMs = Date.now() - startedAt;
-    snapshot.progress.steps.forEach((step) => {
-      step.status = "done";
-    });
+    snapshot.progress.steps.forEach(step => { step.status = "done"; });
     snapshot.progress.current = null;
   } catch (err) {
-    const running = snapshot.progress.steps.find((step) => step.status === "running");
+    if (snapshot.invalid) return;
+    const running = snapshot.progress.steps.find(step => step.status === "running");
     if (running) {
       running.status = "failed";
       running.detail = "не удалось прочитать";
     }
     snapshot.progress.current = null;
-    snapshot.error = {
-      kind: err?.kind ?? "portal_error",
-      message: err?.message ?? String(err),
-      code: err?.code ?? null,
-      scope: err?.scope ?? null,
-      userMessage: err?.userMessage ?? null,
-    };
-    console.log(
-      `[snapshot] refresh failed: ${snapshot.error.kind}${snapshot.error.code ? ` (${snapshot.error.code})` : ""} — ${snapshot.error.message}`,
-    );
+    cache.failed(snapshot, err);
+    // Не пишем необработанные ошибки/ответы upstream или идентификаторы сессии.
+    console.log("[snapshot] refresh failed");
   } finally {
-    snapshot.progress.finishedAt = new Date().toISOString();
+    if (!snapshot.invalid) snapshot.progress.finishedAt = new Date().toISOString();
     snapshot.building = false;
+  }
+}
+
+function refreshIfDue(snapshot, portal) {
+  if (snapshot.invalid || snapshot.building) return;
+  const now = Date.now();
+  if ((!snapshot.data || now - snapshot.at >= REFRESH_MS) &&
+      (!snapshot.lastAttemptAt || now - snapshot.lastAttemptAt >= RETRY_MS)) {
+    void refresh(snapshot, portal);
   }
 }
 
@@ -217,7 +191,7 @@ function parseFilters(query, snap, scope = null) {
       : rawCategory === "all"
         ? null
         : Number(rawCategory);
-  return { range, categoryId, managerId, departmentId, allowedCategories: allowedSet };
+  return { range, categoryId, managerId, departmentId, allowedCategories: allowedSet, scope };
 }
 
 function departmentUserIds(snap, departmentId) {
@@ -242,56 +216,28 @@ function filterDeals(snap, filters) {
 }
 
 // ---- кто открыл приложение -------------------------------------------------
-// Личность приходит только от шлюза платформы: входящие X-Vibe-* срезаются шлюзом,
-// клиент их подделать не может. Локальный режим включается отдельной переменной.
-function identityFrom(req) {
-  const rawId = req.headers["x-vibe-user-id"];
-  const gateway = typeof rawId === "string" && rawId.length > 0;
-  const userId = gateway && /^\d+$/.test(rawId) ? Number(rawId) : null;
-  const rawName = req.headers["x-vibe-user-name-encoded"];
-  let name = "";
-  if (typeof rawName === "string" && rawName) {
-    try {
-      name = decodeURIComponent(rawName);
-    } catch {
-      name = "";
-    }
-  }
-  const role = String(req.headers["x-vibe-user-role"] ?? "").toUpperCase();
-
-  if (!gateway && process.env.PULT_LOCAL_ADMIN === "1") {
-    return {
-      userId: null,
-      name: "Локальный администратор",
-      role: "ADMIN",
-      isAdmin: true,
-      adminSource: "local",
-      gateway: false,
-    };
-  }
-  const byRole = role === "ADMIN";
-  const byList = userId !== null && ADMIN_ALLOWLIST.has(userId);
-  return {
-    userId,
-    name,
-    role,
-    isAdmin: byRole || byList,
-    adminSource: byRole ? "role" : byList ? "allowlist" : null,
-    gateway,
-  };
-}
-
-function departmentIdsOf(snap, userId) {
-  if (!userId || !snap) return [];
-  const user = snap.users.find((u) => u.id === userId);
-  return user?.departmentIds ?? [];
-}
-
 async function scopeFor(snap, identity) {
   const bindings = await settingsStore.list();
-  const departmentIds = departmentIdsOf(snap, identity.userId);
-  const scope = resolveScope(bindings, { ...identity, departmentIds }, snap.funnels);
+  const departmentIds = identity.departmentIds;
+  const scope = resolveScope(bindings, identity, snap.funnels);
   return { ...scope, departmentIds };
+}
+
+function scopedSnapshot(snap, scope) {
+  if (scope.mode === "ADMIN") return snap;
+  const ids = new Set(scope.allowed.map(Number));
+  const deals = snap.deals.filter(d => ids.has(Number(d.categoryId)));
+  const dealIds = new Set(deals.map(d => d.id));
+  const companyIds = new Set(deals.map(d => d.companyId));
+  return {
+    ...snap,
+    deals,
+    funnels: snap.funnels.filter(f => ids.has(Number(f.id))),
+    stages: snap.stages.filter(s => ids.has(Number(s.categoryId))),
+    history: snap.history.filter(h => dealIds.has(h.ownerId)),
+    activities: snap.activities.filter(a => dealIds.has(a.ownerId)),
+    companyById: new Map([...snap.companyById].filter(([id]) => companyIds.has(id))),
+  };
 }
 
 function noAccessBody(scope) {
@@ -356,13 +302,18 @@ function dealCard(snap, deal, now = new Date()) {
   };
 }
 
-function freshness() {
+function publicProgress(snapshot) {
+  if (snapshot.isAdmin) return snapshot.progress;
+  return { ...snapshot.progress, steps: snapshot.progress.steps.map(step => ({ ...step, detail: "" })) };
+}
+
+function freshness(snapshot) {
   return {
     builtAt: snapshot.at ? new Date(snapshot.at).toISOString() : null,
     ageMs: snapshot.at ? Date.now() - snapshot.at : null,
     building: snapshot.building,
     refreshMs: REFRESH_MS,
-    progress: snapshot.progress,
+    progress: publicProgress(snapshot),
     warning: snapshot.error ? failureText(snapshot.error) : null,
     errorKind: snapshot.error?.kind ?? null,
     quality: snapshot.data?.quality ?? null,
@@ -388,7 +339,7 @@ function emptyContext(filters) {
 }
 
 // ---- экраны ----------------------------------------------------------------
-async function screen01(snap, filters, now) {
+async function screen01(snap, filters, now, snapshot) {
   const deals = filterDeals(snap, filters);
   const sales = A.salesInPeriod(deals, filters.range, snap.successEntryByDeal);
   const prevSales = A.salesInPeriod(
@@ -403,7 +354,7 @@ async function screen01(snap, filters, now) {
   const winRate = closedTotal ? (outcomes.success.length / closedTotal) * 100 : null;
   const active = deals.filter((d) => d.stageSemanticId === "P");
 
-  const plans = await planStore.list();
+  const plans = (await planStore.list()).filter(plan => planVisibleInScope(plan, filters.scope));
   const revenuePlan = A.budgetFact(plans, {
     metric: "REVENUE",
     scopeType: "FUNNEL",
@@ -437,7 +388,7 @@ async function screen01(snap, filters, now) {
   return {
     ...emptyContext(filters),
     screen: "01",
-    freshness: freshness(),
+    freshness: freshness(snapshot),
     kpi: {
       revenue: summary.revenue,
       revenueDelta: A.comparePeriods(summary.revenue, prev.revenue),
@@ -469,7 +420,7 @@ async function screen01(snap, filters, now) {
   };
 }
 
-async function screen02(snap, filters, now) {
+async function screen02(snap, filters, now, snapshot) {
   const deals = filterDeals(snap, filters);
   const sales = A.salesInPeriod(deals, filters.range, snap.successEntryByDeal);
   const prevSales = A.salesInPeriod(
@@ -500,7 +451,7 @@ async function screen02(snap, filters, now) {
   return {
     ...emptyContext(filters),
     screen: "02",
-    freshness: freshness(),
+    freshness: freshness(snapshot),
     kpi: {
       revenue: summary.revenue,
       revenueDelta: A.comparePeriods(summary.revenue, prev.revenue),
@@ -525,11 +476,11 @@ async function screen02(snap, filters, now) {
   };
 }
 
-async function screen03(snap, filters, now) {
+async function screen03(snap, filters, now, snapshot) {
   const deals = filterDeals(snap, filters);
   const sales = A.salesInPeriod(deals, filters.range, snap.successEntryByDeal);
   const summary = A.summarizeSales(sales);
-  const plans = await planStore.list();
+  const plans = (await planStore.list()).filter(plan => planVisibleInScope(plan, filters.scope));
   const funnelScope = filters.categoryId === null ? "ALL" : filters.categoryId;
 
   const revenuePlan = A.budgetFact(plans, {
@@ -593,7 +544,7 @@ async function screen03(snap, filters, now) {
   return {
     ...emptyContext(filters),
     screen: "03",
-    freshness: freshness(),
+    freshness: freshness(snapshot),
     plansPresent: Boolean(revenuePlan || countPlan),
     revenue,
     count,
@@ -610,7 +561,7 @@ async function screen03(snap, filters, now) {
   };
 }
 
-async function screen04(snap, filters, now) {
+async function screen04(snap, filters, now, snapshot) {
   const deals = filterDeals(snap, filters);
   const active = deals.filter((d) => d.stageSemanticId === "P");
   const stageFilter = (row) => filters.categoryId === null || row.categoryId === filters.categoryId;
@@ -660,7 +611,7 @@ async function screen04(snap, filters, now) {
   return {
     ...emptyContext(filters),
     screen: "04",
-    freshness: freshness(),
+    freshness: freshness(snapshot),
     stages,
     totals: {
       activeCount: active.length,
@@ -683,7 +634,7 @@ async function screen04(snap, filters, now) {
   };
 }
 
-async function screen05(snap, filters, now) {
+async function screen05(snap, filters, now, snapshot) {
   const deals = filterDeals(snap, filters);
   const dealsById = new Map(deals.map((deal) => [deal.id, deal]));
   const funnels =
@@ -715,13 +666,13 @@ async function screen05(snap, filters, now) {
   return {
     ...emptyContext(filters),
     screen: "05",
-    freshness: freshness(),
+    freshness: freshness(snapshot),
     cohorts,
     historyAvailable: snap.quality.historyAvailable,
   };
 }
 
-async function screen06(snap, filters, now) {
+async function screen06(snap, filters, now, snapshot) {
   const deals = filterDeals(snap, filters);
   const sales = A.salesInPeriod(deals, filters.range, snap.successEntryByDeal);
   const prevSales = A.salesInPeriod(
@@ -729,7 +680,7 @@ async function screen06(snap, filters, now) {
     { from: filters.range.prevFrom, to: filters.range.prevTo },
     snap.successEntryByDeal,
   );
-  const plans = await planStore.list();
+  const plans = (await planStore.list()).filter(plan => planVisibleInScope(plan, filters.scope));
   const result = A.managerBreakdown(deals, {
     sales,
     prevSales,
@@ -745,7 +696,7 @@ async function screen06(snap, filters, now) {
   return {
     ...emptyContext(filters),
     screen: "06",
-    freshness: freshness(),
+    freshness: freshness(snapshot),
     managers: result.managers.map((row) => ({
       ...row,
       manager: managerName(snap, row.managerId),
@@ -760,9 +711,9 @@ async function screen06(snap, filters, now) {
   };
 }
 
-async function screen07(snap, filters, now) {
+async function screen07(snap, filters, now, snapshot) {
   const managerId = filters.managerId ? Number(filters.managerId) : null;
-  const plans = await planStore.list();
+  const plans = (await planStore.list()).filter(plan => planVisibleInScope(plan, filters.scope));
 
   if (!managerId) {
     const deals = filterDeals(snap, filters);
@@ -780,7 +731,7 @@ async function screen07(snap, filters, now) {
     return {
       ...emptyContext(filters),
       screen: "07",
-      freshness: freshness(),
+      freshness: freshness(snapshot),
       needsManager: true,
       managers: result.managers.map((row) => ({
         managerId: row.managerId,
@@ -862,7 +813,7 @@ async function screen07(snap, filters, now) {
   return {
     ...emptyContext(filters),
     screen: "07",
-    freshness: freshness(),
+    freshness: freshness(snapshot),
     profile: {
       managerId,
       name: managerName(snap, managerId),
@@ -917,7 +868,7 @@ async function screen07(snap, filters, now) {
   };
 }
 
-async function screen08(snap, filters, now) {
+async function screen08(snap, filters, now, snapshot) {
   const deals = filterDeals(snap, filters);
   const stats = A.activityStats(snap.activities ?? [], deals, filters.range, {
     managerOfDeal: (deal) => deal.assignedById,
@@ -927,7 +878,7 @@ async function screen08(snap, filters, now) {
   return {
     ...emptyContext(filters),
     screen: "08",
-    freshness: freshness(),
+    freshness: freshness(snapshot),
     ...stats,
     managers: stats.managers.map((row) => ({
       ...row,
@@ -938,7 +889,7 @@ async function screen08(snap, filters, now) {
   };
 }
 
-async function screen09(snap, filters, now) {
+async function screen09(snap, filters, now, snapshot) {
   const deals = filterDeals(snap, filters);
   const overview = A.controlOverview(deals, {
     activityByDeal: snap.activityByDeal,
@@ -952,7 +903,7 @@ async function screen09(snap, filters, now) {
   return {
     ...emptyContext(filters),
     screen: "09",
-    freshness: freshness(),
+    freshness: freshness(snapshot),
     ...overview,
     byManager: overview.byManager.map((row) => ({
       ...row,
@@ -961,7 +912,7 @@ async function screen09(snap, filters, now) {
   };
 }
 
-async function screen10(snap, filters, now) {
+async function screen10(snap, filters, now, snapshot) {
   const deals = filterDeals(snap, filters);
   const report = A.lossBreakdown(deals, snap.history, filters.range, {
     successEntryByDeal: snap.successEntryByDeal,
@@ -974,7 +925,7 @@ async function screen10(snap, filters, now) {
   return {
     ...emptyContext(filters),
     screen: "10",
-    freshness: freshness(),
+    freshness: freshness(snapshot),
     ...report,
     byManager: report.byManager.map((row) => ({
       ...row,
@@ -989,13 +940,13 @@ async function screen10(snap, filters, now) {
   };
 }
 
-async function screen11(snap, filters, now) {
+async function screen11(snap, filters, now, snapshot) {
   const deals = filterDeals(snap, filters);
   const report = A.forecastReport(deals, snap.stages, snap.history, {
     categoryId: filters.categoryId,
     now,
   });
-  const plans = await planStore.list();
+  const plans = (await planStore.list()).filter(plan => planVisibleInScope(plan, filters.scope));
   const revenuePlan = A.budgetFact(plans, {
     metric: "REVENUE",
     scopeType: "FUNNEL",
@@ -1005,7 +956,7 @@ async function screen11(snap, filters, now) {
   return {
     ...emptyContext(filters),
     screen: "11",
-    freshness: freshness(),
+    freshness: freshness(snapshot),
     forecast: report.forecast,
     plan: A.planFact({ plan: revenuePlan, fact: report.forecast.weighted, range: filters.range, now }),
     probabilities: report.probabilities,
@@ -1029,7 +980,7 @@ async function screen11(snap, filters, now) {
   };
 }
 
-async function screen12(snap, filters, now) {
+async function screen12(snap, filters, now, snapshot) {
   const deals = filterDeals(snap, filters);
   const report = A.clientReport(deals, filters.range, {
     successEntryByDeal: snap.successEntryByDeal,
@@ -1039,7 +990,7 @@ async function screen12(snap, filters, now) {
   return {
     ...emptyContext(filters),
     screen: "12",
-    freshness: freshness(),
+    freshness: freshness(snapshot),
     ...report,
     companiesAvailable: snap.quality.companiesAvailable,
   };
@@ -1215,7 +1166,27 @@ const MIME_BY_EXT = {
   ".ico": "image/x-icon",
 };
 
+function errorResponse(error) {
+  const denied = isPortalAccessDenied(error);
+  return {
+    status: denied ? accessStatus(error) : 503,
+    payload: {
+      error: failureText(error),
+      kind: error.kind ?? "portal_error",
+      accessRevoked: denied,
+      dataUnavailable: denied || !isTemporaryPortalFailure(error),
+      temporary: !denied && isTemporaryPortalFailure(error),
+    },
+  };
+}
+
 function sendJson(res, status, payload) {
+  const entry = responseEntries.get(res);
+  if (entry) {
+    cache.expireData(entry);
+    const problem = entry.invalid || (entry.error && !entry.data && !isTemporaryPortalFailure(entry.error) ? entry.error : null);
+    if (problem) ({ status, payload } = errorResponse(problem));
+  }
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
@@ -1243,27 +1214,34 @@ async function readJsonBody(req, limit = 128 * 1024) {
   }
 }
 
-function snapshotOrWait(res) {
+function snapshotOrWait(res, snapshot) {
+  cache.expireData(snapshot);
+  if (snapshot.invalid) {
+    const {status, payload} = errorResponse(snapshot.invalid);
+    sendJson(res, status, payload);
+    return null;
+  }
   if (snapshot.data) return snapshot.data;
-  const kind = snapshot.error?.kind ?? (KEY && BASE ? "loading" : "no_key");
+  const kind = snapshot.error?.kind ?? "loading";
   if (kind === "loading") {
     sendJson(res, 202, {
       error: "Данные ещё загружаются. Портал отвечает медленно — обычно это занимает до минуты.",
       kind,
-      freshness: freshness(),
+      freshness: freshness(snapshot),
     });
     return null;
   }
   sendJson(res, 503, {
+    dataUnavailable: true,
     error: failureText(snapshot.error ?? { kind }),
     kind,
     code: snapshot.error?.code ?? null,
-    freshness: freshness(),
+    freshness: freshness(snapshot),
   });
   return null;
 }
 
-const server = http.createServer(async (req, res) => {
+export const server = http.createServer(async (req, res) => {
   let url;
   try {
     url = new URL(req.url, "http://localhost");
@@ -1276,30 +1254,51 @@ const server = http.createServer(async (req, res) => {
   res.setHeader("Referrer-Policy", "same-origin");
   res.setHeader("Content-Security-Policy", CONTENT_SECURITY_POLICY);
 
+  let identity, snapshot, portal;
   try {
+    if (url.pathname.startsWith("/api/")) {
+      const context = await createAuthenticatedPortalContext(req.headers, portalConfig);
+      identity = {
+        ...context.identity,
+        role: context.identity.isAdmin ? "ADMIN" : "USER",
+        adminSource: context.identity.isAdmin ? "profile" : null,
+        gateway: true,
+      };
+      portal = context.portalClient;
+      snapshot = cache.acquire(identity);
+      responseEntries.set(res, snapshot);
+      // Несекретный случайный идентификатор представления. При смене сессии,
+      // роли, отдела или привязок клиент не должен оставлять прежние данные.
+      const settingsVersion = identity.isAdmin ? "" : (await settingsStore.state()).version;
+      res.setHeader("X-Pult-Context", snapshot.viewId + ":" + settingsVersion);
+      if (snapshot.invalid) {
+        const {status, payload} = errorResponse(snapshot.invalid);
+        sendJson(res, status, payload);
+        return;
+      }
+      cache.expireData(snapshot);
+      refreshIfDue(snapshot, portal);
+    }
     if (url.pathname === "/api/health") {
-      const identity = identityFrom(req);
       const snapshotInfo = {
         builtAt: snapshot.at ? new Date(snapshot.at).toISOString() : null,
         building: snapshot.building,
         deals: snapshot.data?.deals?.length ?? 0,
-        progress: snapshot.progress,
+        progress: publicProgress(snapshot),
       };
-      // Путь к .env, права ключа и ошибки портала — только администратору.
+      // Расширенная диагностика — только администратору, без ключа и сессии.
       sendJson(
         res,
         200,
         identity.isAdmin
           ? {
               keyPresent: Boolean(KEY),
-              keySource: KEY ? (KEY_FROM_ENVIRONMENT ? "environment" : ENV_FILE) : null,
-              keyCard: keyInfo,
               baseUrlPresent: Boolean(BASE),
               portalDomain: DOMAIN || null,
               portalTimeoutMs: PORTAL_TIMEOUT_MS,
               snapshot: {
                 ...snapshotInfo,
-                lastError: snapshot.error,
+                lastError: snapshot.error ? { kind: snapshot.error.kind, code: snapshot.error.code, message: failureText(snapshot.error) } : null,
                 history: snapshot.data?.history?.length ?? 0,
                 lastDurationMs: snapshot.lastDurationMs,
               },
@@ -1308,7 +1307,7 @@ const server = http.createServer(async (req, res) => {
               keyPresent: Boolean(KEY),
               baseUrlPresent: Boolean(BASE),
               portalDomain: DOMAIN || null,
-              snapshot: snapshotInfo,
+              snapshot: { builtAt: snapshotInfo.builtAt, building: snapshotInfo.building, progress: snapshotInfo.progress },
             },
       );
       return;
@@ -1316,12 +1315,13 @@ const server = http.createServer(async (req, res) => {
 
     // Лёгкий маршрут для экрана загрузки: только шаги и состояние, без данных портала.
     if (url.pathname === "/api/progress") {
-      const kind = snapshot.error?.kind ?? (KEY && BASE ? null : "no_key");
+      const kind = snapshot.error?.kind ?? null;
       sendJson(res, 200, {
         ok: true,
         ready: Boolean(snapshot.data),
+        dataUnavailable: !snapshot.data && Boolean(snapshot.error),
         building: snapshot.building,
-        progress: snapshot.progress,
+        progress: publicProgress(snapshot),
         builtAt: snapshot.at ? new Date(snapshot.at).toISOString() : null,
         refreshMs: REFRESH_MS,
         warning: snapshot.error ? failureText(snapshot.error) : null,
@@ -1332,11 +1332,10 @@ const server = http.createServer(async (req, res) => {
 
     // Кто я и что мне разрешено — доступно ещё до готовности снимка.
     if (url.pathname === "/api/me") {
-      const identity = identityFrom(req);
       const snap = snapshot.data;
       const scope = snap ? await scopeFor(snap, identity) : null;
       const departments = snap
-        ? (identity.userId ? departmentIdsOf(snap, identity.userId) : [])
+        ? (identity.userId ? identity.departmentIds : [])
             .map((id) => snap.departments.find((d) => String(d.id) === String(id)))
             .filter(Boolean)
             .map((d) => ({ id: d.id, name: d.name }))
@@ -1365,35 +1364,36 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (url.pathname === "/api/meta") {
-      const snap = snapshotOrWait(res);
+      const snap = snapshotOrWait(res, snapshot);
       if (!snap) return;
-      const identity = identityFrom(req);
       const scope = await scopeFor(snap, identity);
       const visibleFunnels = allowedFunnels(snap.funnels, scope);
+      const visibleIds = new Set(visibleFunnels.map(f => Number(f.id)));
+      const visibleDeals = snap.deals.filter(d => visibleIds.has(Number(d.categoryId)));
       sendJson(res, 200, {
-        freshness: freshness(),
+        freshness: freshness(snapshot),
         me: {
           id: identity.userId,
           name: identity.name,
           isAdmin: identity.isAdmin,
           role: identity.role,
           adminSource: identity.adminSource,
-          departments: (identity.userId ? departmentIdsOf(snap, identity.userId) : [])
+          departments: (identity.userId ? identity.departmentIds : [])
             .map((id) => snap.departments.find((d) => String(d.id) === String(id)))
             .filter(Boolean)
             .map((d) => ({ id: d.id, name: d.name })),
         },
         scope: { mode: scope.mode, allowed: scope.allowed, reason: scope.reason },
         funnels: visibleFunnels,
-        stages: snap.stages,
+        stages: snap.stages.filter(s => visibleIds.has(Number(s.categoryId))),
         managers: snap.users
           .map((u) => ({ id: u.id, name: u.name }))
           .sort((a, b) => a.name.localeCompare(b.name, "ru")),
         departments: snap.departments.map((d) => ({ id: d.id, name: d.name })),
-        currency: snap.deals[0]?.currency ?? "RUB",
+        currency: visibleDeals[0]?.currency ?? "RUB",
         totals: {
-          deals: snap.deals.length,
-          active: snap.deals.filter((d) => d.stageSemanticId === "P").length,
+          deals: visibleDeals.length,
+          active: visibleDeals.filter((d) => d.stageSemanticId === "P").length,
           users: snap.users.length,
         },
       });
@@ -1404,19 +1404,18 @@ const server = http.createServer(async (req, res) => {
       // Ручное обновление не чаще раза в минуту: иначе кнопкой можно непрерывно
       // нагружать портал, общий с рабочим пространством сотрудников.
       const now = Date.now();
-      const throttled = now - lastForcedRefreshAt < 60_000;
+      const throttled = snapshot.building || now - snapshot.lastForcedRefreshAt < 60_000;
       if (!throttled) {
-        lastForcedRefreshAt = now;
-        void refresh();
+        snapshot.lastForcedRefreshAt = now;
+        void refresh(snapshot, portal);
       }
-      sendJson(res, 202, { ok: true, throttled, freshness: freshness() });
+      sendJson(res, 202, { ok: true, throttled, freshness: freshness(snapshot) });
       return;
     }
 
     if (url.pathname.startsWith("/api/screen/")) {
-      const snap = snapshotOrWait(res);
+      const snap = snapshotOrWait(res, snapshot);
       if (!snap) return;
-      const identity = identityFrom(req);
       const scope = await scopeFor(snap, identity);
       if (scope.mode === "NONE") {
         sendJson(res, 403, { ...noAccessBody(scope), scope: { mode: scope.mode } });
@@ -1448,15 +1447,14 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 404, { error: "Экран пока не реализован" });
         return;
       }
-      sendJson(res, 200, await builder(snap, filters, now));
+      sendJson(res, 200, await builder(scopedSnapshot(snap, scope), filters, now, snapshot));
       return;
     }
 
     if (url.pathname === "/api/deals" && req.method === "POST") {
-      const snap = snapshotOrWait(res);
+      const snap = snapshotOrWait(res, snapshot);
       if (!snap) return;
       const body = await readJsonBody(req);
-      const identity = identityFrom(req);
       const scope = await scopeFor(snap, identity);
       if (scope.mode === "NONE") {
         sendJson(res, 403, noAccessBody(scope));
@@ -1488,13 +1486,12 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 403, noAccessBody(scope));
         return;
       }
-      sendJson(res, 200, dealsPayload(snap, filters, body, new Date()));
+      sendJson(res, 200, dealsPayload(scopedSnapshot(snap, scope), filters, body, new Date()));
       return;
     }
 
     // ---- менеджер настроек: только ADMIN платформы -------------------------
     if (url.pathname === "/api/settings" && (req.method === "GET" || req.method === "PUT")) {
-      const identity = identityFrom(req);
       if (!identity.isAdmin) {
         sendJson(res, 403, {
           error: "Режим доступен только администратору",
@@ -1502,7 +1499,7 @@ const server = http.createServer(async (req, res) => {
         });
         return;
       }
-      const snap = snapshotOrWait(res);
+      const snap = snapshotOrWait(res, snapshot);
       if (!snap) return;
       if (req.method === "GET") {
         const state = await settingsStore.state();
@@ -1552,12 +1549,11 @@ const server = http.createServer(async (req, res) => {
 
     // Проверка эффекта: что именно увидит выбранный сотрудник с текущими привязками.
     if (url.pathname === "/api/settings/preview" && req.method === "GET") {
-      const identity = identityFrom(req);
       if (!identity.isAdmin) {
         sendJson(res, 403, { error: "Режим доступен только администратору", kind: "admin_only" });
         return;
       }
-      const snap = snapshotOrWait(res);
+      const snap = snapshotOrWait(res, snapshot);
       if (!snap) return;
       const userId = Number(url.searchParams.get("userId"));
       if (!Number.isFinite(userId) || userId <= 0) {
@@ -1601,13 +1597,12 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (url.pathname === "/api/plans" && req.method === "GET") {
-      const identity = identityFrom(req);
       const plans = await planStore.list();
       if (identity.isAdmin) {
         sendJson(res, 200, { plans });
         return;
       }
-      const snap = snapshotOrWait(res);
+      const snap = snapshotOrWait(res, snapshot);
       if (!snap) return;
       const scope = await scopeFor(snap, identity);
       sendJson(res, 200, { plans: plans.filter((plan) => planVisibleInScope(plan, scope)) });
@@ -1615,7 +1610,6 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === "/api/plans" && req.method === "POST") {
       const body = await readJsonBody(req);
-      const identity = identityFrom(req);
       const scopeType = String(body.scopeType ?? "FUNNEL").toUpperCase();
       if (!identity.isAdmin) {
         // Планы по менеджерам и отделам — управленческие: их создаёт только администратор.
@@ -1626,7 +1620,7 @@ const server = http.createServer(async (req, res) => {
           });
           return;
         }
-        const snap = snapshotOrWait(res);
+        const snap = snapshotOrWait(res, snapshot);
         if (!snap) return;
         const scope = await scopeFor(snap, identity);
         const check = checkCategoryAccess(
@@ -1646,7 +1640,6 @@ const server = http.createServer(async (req, res) => {
     if (planMatch) {
       // Изменение и удаление планов — управленческая операция: проверяем роль
       // на сервере, а не только скрываем кнопки в интерфейсе.
-      const identity = identityFrom(req);
       if (!identity.isAdmin) {
         sendJson(res, 403, { error: "Изменять планы может администратор", kind: "admin_only" });
         return;
@@ -1703,15 +1696,20 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (err instanceof PortalError) {
-      sendJson(res, 502, { error: failureText(err), kind: err.kind, code: err.code });
+      if (isPortalAccessDenied(err) || !isTemporaryPortalFailure(err)) {
+        const rawId = req.headers["x-vibe-user-id"];
+        const userId = typeof rawId === "string" && /^\d+$/.test(rawId) ? Number(rawId) : null;
+        cache.deny(err, { userId });
+      }
+      const {status, payload} = errorResponse(err);
+      sendJson(res, status, payload);
       return;
     }
-    console.error("[server] unhandled error", err);
-    sendJson(res, 500, { error: "Внутренняя ошибка сервера" });
+    console.error("[server] unhandled error");
+    sendJson(res, 500, { error: "Внутренняя ошибка сервера", dataUnavailable: true });
   }
 });
 
-server.listen(PORT, () => console.log(`[pult] listening on ${PORT}`));
-void probeKey();
-void refresh();
-setInterval(() => void refresh(), REFRESH_MS).unref();
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  server.listen(PORT, () => console.log(`[pult] listening on ${PORT}`));
+}
