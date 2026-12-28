@@ -1401,6 +1401,9 @@ function errorResponse(error) {
       accessRevoked: denied,
       dataUnavailable: denied || !isTemporaryPortalFailure(error),
       temporary: !denied && isTemporaryPortalFailure(error),
+      ...(error.diagnostic
+        ? { diagnostic: error.diagnostic }
+        : {}),
     },
   };
 }

@@ -163,3 +163,90 @@ test("paged не зацикливается на пустой странице",
   );
   assert.deepEqual(rows, []);
 });
+
+
+test("portal failure diagnostics contain safe metadata only", async () => {
+  const logs = [];
+  const secret = "PRIVATE_SESSION_AND_CUSTOMER_DATA";
+
+  const client = createPortalClient({
+    baseUrl: BASE,
+    key: "test-key",
+    authorization: "Bearer " + secret,
+    logger: {
+      log: line => logs.push(line)
+    }
+  });
+
+  await assert.rejects(
+    () => withFetch(
+      () => Promise.resolve(jsonResponse(400, {
+        success: false,
+        error: {
+          code: "INVALID_PARAMS",
+          message: secret,
+          details: { customer: secret }
+        }
+      })),
+      () => client.post("/deals/search", {
+        filter: { title: secret }
+      })
+    ),
+    error => {
+      assert.equal(error.status, 400);
+
+      assert.deepEqual(error.diagnostic, {
+        endpoint: "/deals/search",
+        httpStatus: 400,
+        upstreamStatus: 400,
+        code: "INVALID_PARAMS",
+        kind: "portal_error"
+      });
+
+      assert.equal(
+        JSON.stringify(error.diagnostic).includes(secret),
+        false
+      );
+
+      return true;
+    }
+  );
+
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].includes(secret), false);
+  assert.equal(logs[0].includes("test-key"), false);
+});
+
+test("unknown upstream codes are not exposed in diagnostics", async () => {
+  const logs = [];
+  const secret = "PRIVATE_UNKNOWN_UPSTREAM_VALUE";
+
+  const client = createPortalClient({
+    baseUrl: BASE,
+    key: "test-key",
+    authorization: "Bearer test-session",
+    logger: {
+      log: line => logs.push(line)
+    }
+  });
+
+  await assert.rejects(
+    () => withFetch(
+      () => Promise.resolve(jsonResponse(422, {
+        success: false,
+        error: {
+          code: secret,
+          message: secret
+        }
+      })),
+      () => client.post("/deals/search", {})
+    ),
+    error => {
+      assert.equal(error.diagnostic.upstreamStatus, 422);
+      assert.equal(error.diagnostic.code, null);
+      return true;
+    }
+  );
+
+  assert.equal(logs[0].includes(secret), false);
+});
