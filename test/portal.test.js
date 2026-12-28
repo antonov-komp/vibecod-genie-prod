@@ -250,3 +250,55 @@ test("unknown upstream codes are not exposed in diagnostics", async () => {
 
   assert.equal(logs[0].includes(secret), false);
 });
+
+
+test("CRM reads use v2 and preserve employee authorization", async () => {
+  const calls = [];
+
+  const client = createPortalClient({
+    baseUrl: BASE,
+    key: "test-app-key",
+    authorization: "Bearer test-user-session",
+    logger: silent
+  });
+
+  const filter = {
+    categoryId: 36,
+    stageSemanticId: "S",
+    closedAt: {
+      $gte: "2026-11-01T00:00:00Z",
+      $lte: "2026-11-30T23:59:59Z"
+    }
+  };
+
+  await withFetch(
+    (url, init) => {
+      calls.push({
+        path: new URL(url).pathname,
+        headers: new Headers(init.headers),
+        body: JSON.parse(init.body)
+      });
+
+      return Promise.resolve(jsonResponse(200, {
+        success: true,
+        data: []
+      }));
+    },
+    async () => {
+      await client.post("/deals/search", { filter });
+      await client.post("/deals/aggregate", { filter });
+    }
+  );
+
+  assert.equal(calls.length, 2);
+
+  for (const call of calls) {
+    assert.equal(call.headers.get("X-Crm-Api"), "v2");
+    assert.equal(call.headers.get("X-Api-Key"), "test-app-key");
+    assert.equal(
+      call.headers.get("Authorization"),
+      "Bearer test-user-session"
+    );
+    assert.deepEqual(call.body.filter, filter);
+  }
+});
