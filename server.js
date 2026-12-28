@@ -132,6 +132,7 @@ async function refresh(snapshot, portal) {
     });
     if (snapshot.invalid) return;
     snapshot.details.clear();
+    snapshot.readJobs?.clear();
     snapshot.data = data;
     snapshot.reference = null;
     snapshot.referenceAt = 0;
@@ -202,10 +203,125 @@ function ensureDetail(snapshot, portal, reference, filters, screen, body, settin
     }).finally(()=>{entry.pending=false;entry.at=Date.now();});
   return entry;
 }
+async function waitForDetail(entry, timeoutMs = 500) {
+  if (!entry.pending) return;
+
+  let timer;
+
+  try {
+    await Promise.race([
+      entry.promise,
+      new Promise(resolve => {
+        timer = setTimeout(resolve, timeoutMs);
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function pendingDetails(reference, entry) {
   return {...reference,quality:{...reference.quality,referenceOnly:false,detailsComplete:false,
     detailsPending:entry.pending,detailsUnavailable:!!entry.error,
     sources:{...reference.quality.sources,details:{complete:false,reason:entry.pending?"pending":"unavailable"}}}};
+}
+
+function ensureReadJob(
+  snapshot, reference, settingsVersion, key, portal, work
+) {
+  if (snapshot.invalid) throw snapshot.invalid;
+
+  const jobs = snapshot.readJobs ??= new Map();
+  const now = Date.now();
+
+  for (const [id, job] of jobs) {
+    if (
+      job.reference !== reference ||
+      job.settingsVersion !== settingsVersion ||
+      (!job.pending && now - job.completedAt >= 15000)
+    ) {
+      jobs.delete(id);
+    }
+  }
+
+  const existing = jobs.get(key);
+  if (existing) return existing;
+
+  if ([...jobs.values()].filter(job => job.pending).length >= 2) {
+    throw new PortalError("rate_limited", "read queue full", 429);
+  }
+
+  if (jobs.size >= 8) {
+    const removable = [...jobs].find(([, job]) => !job.pending);
+
+    if (!removable) {
+      throw new PortalError("rate_limited", "read queue full", 429);
+    }
+
+    jobs.delete(removable[0]);
+  }
+
+  const entry = {
+    reference,
+    settingsVersion,
+    pending: true,
+    data: null,
+    error: null,
+    completedAt: 0,
+    promise: null
+  };
+
+  jobs.set(key, entry);
+
+  async function check() {
+    if (snapshot.invalid) throw snapshot.invalid;
+
+    if (
+      (snapshot.data ?? snapshot.reference) !== reference ||
+      jobs.get(key) !== entry
+    ) {
+      throw new PortalError("cache_expired", "read context changed", 503);
+    }
+
+    if (
+      !snapshot.isAdmin &&
+      (await settingsStore.state()).version !== settingsVersion
+    ) {
+      throw new PortalError("context_changed", "settings changed", 409);
+    }
+  }
+
+  const guarded = Object.fromEntries(
+    ["post", "pagedResult"].map(method => [
+      method,
+      async (...args) => {
+        await check();
+        const result = await portal[method](...args);
+        await check();
+        return result;
+      }
+    ])
+  );
+
+  entry.promise = (async () => {
+    try {
+      await check();
+      const result = await work(guarded);
+      await check();
+      entry.data = result;
+    } catch (error) {
+      entry.error = error;
+
+      if (isPortalAccessDenied(error)) {
+        cache.deny(error, snapshot);
+      }
+    } finally {
+      entry.pending = false;
+      entry.completedAt = Date.now();
+    }
+  })();
+
+  return entry;
 }
 
 async function autoCategory(portal, snap, filters) {
@@ -1380,7 +1496,10 @@ export const server = http.createServer(async (req, res) => {
       // Несекретный случайный идентификатор представления. При смене сессии,
       // роли, отдела или привязок клиент не должен оставлять прежние данные.
       settingsVersion = identity.isAdmin ? "" : (await settingsStore.state()).version;
-      if(snapshot.settingsVersion!==undefined && snapshot.settingsVersion!==settingsVersion)snapshot.details.clear();
+      if(snapshot.settingsVersion!==undefined && snapshot.settingsVersion!==settingsVersion) {
+        snapshot.details.clear();
+        snapshot.readJobs?.clear();
+      }
       snapshot.settingsVersion=settingsVersion;
       res.setHeader("X-Pult-Context", snapshot.viewId + ":" + settingsVersion);
       if (snapshot.invalid) {
@@ -1547,7 +1666,38 @@ export const server = http.createServer(async (req, res) => {
       }
       const filters = parseFilters(url.searchParams, snap, scope);
       const rawCategory=url.searchParams.get("categoryId");
-      if(!rawCategory||rawCategory==="auto") filters.categoryId=await autoCategory(portal,snap,filters);
+      if (!rawCategory || rawCategory === "auto") {
+        const autoKey = "auto:" + detailCacheKey(
+          "01",
+          {...filters, categoryId:null},
+          {},
+          settingsVersion
+        );
+
+        const job = ensureReadJob(
+          snapshot, snap, settingsVersion, autoKey,
+          portal, guarded => autoCategory(guarded, snap, filters)
+        );
+
+        await waitForDetail(job);
+
+        if (snapshot.invalid) throw snapshot.invalid;
+        if (!(await contextCurrent())) return;
+
+        if (job.pending || (snapshot.data ?? snapshot.reference) !== snap) {
+          sendJson(res, 202, {
+            kind: "query_pending",
+            error: "Данные ещё готовятся.",
+            retryAfterMs: 3000,
+            freshness: freshness(snapshot),
+          });
+          return;
+        }
+
+        if (job.error) throw job.error;
+
+        filters.categoryId = job.data;
+      }
       const requested = filters.categoryId;
       if (requested !== null && scope.mode !== "ADMIN" && !scope.allowed.map(Number).includes(Number(requested))) {
         sendJson(res, 403, { ...noAccessBody(scope), scope: { mode: scope.mode } });
@@ -1576,27 +1726,59 @@ export const server = http.createServer(async (req, res) => {
       // Агрегаты независимы от медленной выборки и не ждут её.
       const aggregateScreen=screen==="01"||screen==="04";
       const detail = ensureDetail(snapshot,portal,snap,filters,screen,{},settingsVersion);
-      const aggregateContext = async () => {
+      let aggregate = null;
+
+      if (aggregateScreen) {
+        const aggregateKey = "aggregate:" + detailCacheKey(
+          "01", filters, {}, settingsVersion
+        );
+
+        const job = ensureReadJob(
+          snapshot, snap, settingsVersion, aggregateKey,
+          portal,
+          guarded => loadDealAggregates(guarded, scoped, filters)
+        );
+
+        await waitForDetail(job);
+
         if (snapshot.invalid) throw snapshot.invalid;
-        if (!identity.isAdmin &&
-            (await settingsStore.state()).version !== settingsVersion) {
-          throw new PortalError("context_changed", "settings changed", 409);
+        if (!(await contextCurrent())) return;
+
+        if (job.pending || (snapshot.data ?? snapshot.reference) !== snap) {
+          sendJson(res, 202, {
+            kind: "query_pending",
+            error: "Данные ещё готовятся.",
+            retryAfterMs: 3000,
+            freshness: freshness(snapshot),
+          });
+          return;
         }
-      };
 
-      const guardedRead = method => async (...args) => {
-        await aggregateContext();
-        const answer = await portal[method](...args);
-        await aggregateContext();
-        return answer;
-      };
+        if (job.error) throw job.error;
 
-      const aggregate = aggregateScreen
-        ? await loadDealAggregates({
-          post: guardedRead("post"),
-          pagedResult: guardedRead("pagedResult")
-        }, scoped, filters) : null;
-      if(!aggregateScreen)await detail.promise;
+        aggregate = job.data;
+      }
+      if (!aggregateScreen) {
+        await waitForDetail(detail);
+
+        if (snapshot.invalid) throw snapshot.invalid;
+
+        if (detail.pending) {
+          if (!(await contextCurrent())) {
+            if (snapshot.invalid) throw snapshot.invalid;
+            return;
+          }
+
+          sendJson(res, 202, {
+            kind: "detail_pending",
+            error: "Подготавливаем детализацию экрана.",
+            retryAfterMs: 3000,
+            freshness: freshness(snapshot),
+          });
+
+          return;
+        }
+      }
       if(snapshot.invalid)throw snapshot.invalid;
       if(!aggregateScreen&&detail.error){if(!(await contextCurrent())){if(snapshot.invalid)throw snapshot.invalid;return;}throw detail.error;}
       const detailSnap=detail.data??pendingDetails(scoped,detail);
@@ -1648,9 +1830,54 @@ export const server = http.createServer(async (req, res) => {
         return;
       }
       if(!detailProfile("drill",body)){sendJson(res,400,{error:"Неизвестный режим детализации"});return;}
-      if(body.categoryId===undefined||body.categoryId===null||body.categoryId==="auto")filters.categoryId=await autoCategory(portal,snap,filters);
+      if (body.categoryId === undefined || body.categoryId === null || body.categoryId === "auto") {
+        const autoKey = "auto:" + detailCacheKey(
+          "01",
+          {...filters, categoryId:null},
+          {},
+          settingsVersion
+        );
+
+        const job = ensureReadJob(
+          snapshot, snap, settingsVersion, autoKey,
+          portal, guarded => autoCategory(guarded, snap, filters)
+        );
+
+        await waitForDetail(job);
+
+        if (snapshot.invalid) throw snapshot.invalid;
+        if (!(await contextCurrent())) return;
+
+        if (job.pending || snapshot.data !== snap) {
+          sendJson(res, 202, {
+            kind: "query_pending",
+            error: "Данные ещё готовятся.",
+            retryAfterMs: 3000,
+            freshness: freshness(snapshot),
+          });
+          return;
+        }
+
+        if (job.error) throw job.error;
+
+        filters.categoryId = job.data;
+      }
       const detail=ensureDetail(snapshot,portal,snap,filters,"drill",body,settingsVersion);
-      await detail.promise;
+
+      await waitForDetail(detail);
+
+      if (snapshot.invalid) throw snapshot.invalid;
+      if (!(await contextCurrent())) return;
+
+      if (detail.pending || snapshot.data !== snap) {
+        sendJson(res, 202, {
+          kind: "detail_pending",
+          error: "Данные ещё готовятся.",
+          retryAfterMs: 3000,
+          freshness: freshness(snapshot),
+        });
+        return;
+      }
       if(snapshot.invalid)throw snapshot.invalid;
       if(detail.error){if(!(await contextCurrent())){if(snapshot.invalid)throw snapshot.invalid;return;}throw detail.error;}
       if(detail.data.quality.detailsUnavailable){sendJson(res,422,{error:"Не удалось определить достоверную область детализации",kind:"invalid_filter",quality:publicQuality(detail.data.quality)});return;}

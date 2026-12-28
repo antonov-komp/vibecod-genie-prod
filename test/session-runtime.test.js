@@ -95,6 +95,7 @@ test("HTTP: реальные маршруты под двумя сотрудни
   const calls = [];
   const failures = new Map();
   let gate = null;
+  let aggregateGate = null;
   let globalKeyRevoked = false;
   const response = (data, status=200, code) => new Response(JSON.stringify(status === 200 ? {success:true,data,meta:{hasMore:false}} : {success:false,error:{code}}), {status,headers:{"content-type":"application/json"}});
   globalThis.fetch = async (url, init) => {
@@ -116,6 +117,9 @@ test("HTTP: реальные маршруты под двумя сотрудни
     if (path === "/users") return response([{id:1,name:"A"},{id:2,name:"B"}]);
     if (path === "/departments") return response([{id:9,name:"Sales"}]);
     if (path === "/deals/aggregate") {
+      if (aggregateGate?.token === token) {
+        await aggregateGate.promise;
+      }
       const body = JSON.parse(init.body);
       assert.equal(body.filter.categoryId, 7);
       const active = body.filter.stageSemanticId === "P";
@@ -244,7 +248,7 @@ test("HTTP: реальные маршруты под двумя сотрудни
   assert.ok(calls.some(c=>c.token===b&&c.path==="/deals/search"&&c.body.filter.assignedById===2));
   // Aggregate 422 is not a fabricated zero or a fallback to the detail sample.
   failures.set(b,{path:"/deals/aggregate",status:422,code:"AGGREGATION_LIMIT_EXCEEDED"});
-  const partial=await req("/api/screen/01?categoryId=7",b);
+  const partial=await req("/api/screen/01?categoryId=7&managerId=2",b);
   assert.equal(partial.status,200);
   assert.equal(partial.json.kpi.revenue,null);
   assert.equal(partial.json.active.count,null);
@@ -287,6 +291,192 @@ test("HTTP: реальные маршруты под двумя сотрудни
   failures.delete(a2);
   await new Promise(r=>setTimeout(r,25));
   assert.equal((await req("/api/meta",a2)).status,401,"late build may not restore data");
+  // Slow detail must return 202 instead of holding the HTTP request.
+  const slowToken = "Bearer vibe_session_slowdetail";
+  await wait(slowToken, p => p.json.ready);
+
+  let releaseSlow;
+
+  gate = {
+    token: slowToken,
+    entered: () => {},
+    promise: new Promise(resolve => {
+      releaseSlow = resolve;
+    })
+  };
+
+  const slowRoute = "/api/screen/02?categoryId=7";
+
+  try {
+    const pending = await req(slowRoute, slowToken);
+    assert.equal(pending.status, 202);
+    assert.equal(pending.json.kind, "detail_pending");
+
+    const detailCalls = () => calls.filter(c =>
+      c.token === slowToken &&
+      c.path === "/deals/search" &&
+      c.body?.select?.includes("title")
+    ).length;
+
+    const beforeRetry = detailCalls();
+    assert.ok(beforeRetry > 0);
+
+    const retry = await req(slowRoute, slowToken);
+    assert.equal(retry.status, 202);
+    assert.equal(detailCalls(), beforeRetry);
+  } finally {
+    releaseSlow();
+    gate = null;
+  }
+
+  let completed;
+
+  for (let i = 0; i < 100; i++) {
+    completed = await req(slowRoute, slowToken);
+    if (completed.status !== 202) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+
+  assert.equal(completed.status, 200);
+  assert.equal(completed.json.kpi.revenue, 100);
+
+  const slowAggregateToken = "Bearer vibe_session_slowaggregate";
+
+  await wait(slowAggregateToken, p => p.json.ready);
+
+  let releaseAggregate;
+
+  aggregateGate = {
+    token: slowAggregateToken,
+    promise: new Promise(resolve => {
+      releaseAggregate = resolve;
+    })
+  };
+
+  const aggregateRoute = "/api/screen/01?categoryId=7";
+
+  const aggregateCalls = () => calls.filter(c =>
+    c.token === slowAggregateToken &&
+    c.path === "/deals/aggregate"
+  ).length;
+
+  try {
+    const pending = await req(aggregateRoute, slowAggregateToken);
+
+    assert.equal(pending.status, 202);
+    assert.equal(pending.json.kind, "query_pending");
+
+    const beforeRetry = aggregateCalls();
+    assert.ok(beforeRetry > 0);
+
+    const retry = await req(aggregateRoute, slowAggregateToken);
+    assert.equal(retry.status, 202);
+    assert.equal(aggregateCalls(), beforeRetry);
+
+  } finally {
+    releaseAggregate();
+    aggregateGate = null;
+  }
+
+  let aggregateDone;
+
+  for (let i = 0; i < 100; i++) {
+    aggregateDone = await req(aggregateRoute, slowAggregateToken);
+    if (aggregateDone.status !== 202) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+
+  assert.equal(aggregateDone.status, 200);
+  assert.equal(aggregateDone.json.kpi.revenue, 100);
+
+  const beforeCached = aggregateCalls();
+
+  assert.equal(
+    (await req(aggregateRoute, slowAggregateToken)).status,
+    200
+  );
+
+  assert.equal(aggregateCalls(), beforeCached);
+
+  failures.set(slowAggregateToken, {
+    path:"/me", status:401, code:"SESSION_REQUIRED"
+  });
+
+  assert.equal(
+    (await req(aggregateRoute, slowAggregateToken)).status,
+    401
+  );
+
+  failures.delete(slowAggregateToken);
+
+  const slowDrillToken = "Bearer vibe_session_slowdrill";
+
+  await wait(slowDrillToken, p => p.json.ready);
+
+  let releaseDrill;
+
+  gate = {
+    token: slowDrillToken,
+    entered: () => {},
+    promise: new Promise(resolve => {
+      releaseDrill = resolve;
+    })
+  };
+
+  const drillBody = {
+    mode:"ids",
+    ids:[100,200],
+    categoryId:7
+  };
+
+  const drillRequest = () => req(
+    "/api/deals", slowDrillToken, {body:drillBody}
+  );
+
+  const drillCalls = () => calls.filter(c =>
+    c.token === slowDrillToken &&
+    c.path === "/deals/search" &&
+    c.body?.select?.includes("title")
+  ).length;
+
+  try {
+    const pending = await drillRequest();
+
+    assert.equal(pending.status, 202);
+    assert.equal(pending.json.kind, "detail_pending");
+
+    const beforeRetry = drillCalls();
+    assert.ok(beforeRetry > 0);
+
+    const retry = await drillRequest();
+
+    assert.equal(retry.status, 202);
+    assert.equal(drillCalls(), beforeRetry);
+
+  } finally {
+    releaseDrill();
+    gate = null;
+  }
+
+  let drillDone;
+
+  for (let i = 0; i < 100; i++) {
+    drillDone = await drillRequest();
+    if (drillDone.status !== 202) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+
+  assert.equal(drillDone.status, 200);
+  assert.deepEqual(drillDone.json.rows.map(r => r.id), [100]);
+
+  failures.set(slowDrillToken, {
+    path:"/me", status:401, code:"SESSION_REQUIRED"
+  });
+
+  assert.equal((await drillRequest()).status, 401);
+
+  failures.delete(slowDrillToken);
+
   const a3="Bearer vibe_session_athird";
   await wait(a3,p=>p.json.ready);
   failures.set(a3,{path:"/deals/aggregate",status:403,code:"BITRIX_ACCESS_DENIED"});

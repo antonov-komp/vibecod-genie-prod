@@ -189,6 +189,16 @@ async function api(path, options = {}) {
   const type = res.headers.get("content-type") ?? "";
   const isJson = type.includes("application/json");
   const json = isJson ? await res.json().catch(() => null) : null;
+
+  if (json && typeof json.error === "object" && json.error !== null) {
+    json.error = "Ошибка шлюза" + " (HTTP " + res.status + ").";
+  }
+
+  const gatewayTemporary =
+    [502, 503, 504].includes(res.status) &&
+    !json?.kind &&
+    !json?.dataUnavailable &&
+    !json?.accessRevoked;
   if (state.sessionLost) return unavailableResult();
   const contextId = res.headers.get("x-pult-context");
   if (contextId) {
@@ -206,7 +216,7 @@ async function api(path, options = {}) {
     return unavailableResult();
   }
   if (json?.dataUnavailable || (!json && res.status < 500) ||
-      (res.status >= 500 && !json?.temporary && !(res.status >= 502 && !isJson))) {
+      (res.status >= 500 && !json?.temporary && !gatewayTemporary && !(res.status >= 502 && !isJson))) {
     markSessionLost(json?.error || "Данные недоступны. Обновите страницу.");
     return unavailableResult();
   }
@@ -364,6 +374,32 @@ async function loadScreen({ silent = false } = {}) {
   if (requestId !== state.requestId) return;
   state.loading = false;
   if (state.sessionLost) return;
+  if (res.status === 202 && ["detail_pending", "query_pending"].includes(json?.kind)) {
+    stopPolling();
+
+    showState(
+      json.error || "Подготавливаем детализацию экрана.",
+      "info"
+    );
+
+    const delay = Math.min(
+      10000,
+      Math.max(1000, Number(json.retryAfterMs) || 3000)
+    );
+
+    setTimeout(() => {
+      if (
+        !state.sessionLost &&
+        requestId === state.requestId &&
+        !state.loading
+      ) {
+        void loadScreen({ silent: true });
+      }
+    }, delay);
+
+    return;
+  }
+
   if (res.status === 202) {
     showState(json?.error || "Данные ещё собираются с портала. Это занимает до минуты.", "info");
     state.lastProgress = json?.freshness?.progress ?? state.lastProgress;
@@ -2243,6 +2279,43 @@ function filterBody() {
   };
 }
 
+let drawerRequestId = 0;
+
+async function requestDrawerData(payload, requestId) {
+  const deadline = Date.now() + 180000;
+
+  const current = () =>
+    !state.sessionLost &&
+    !drawer.hidden &&
+    drawerRequestId === requestId;
+
+  while (current() && Date.now() < deadline) {
+    const result = await api("/api/deals", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: payload,
+    });
+
+    if (!current()) return null;
+
+    if (result.res.status !== 202) return result;
+
+    const delay = Math.min(
+      10000,
+      Math.max(1000, Number(result.json?.retryAfterMs) || 3000)
+    );
+
+    await new Promise(resolve => setTimeout(resolve, delay));
+  }
+
+  if (!current()) return null;
+
+  return {
+    res: { ok:false, status:504 },
+    json: { error: "Данные ещё готовятся." }
+  };
+}
+
 async function openDeals(body, title) {
   if (state.sessionLost) return;
   drawer.hidden = false;
@@ -2250,12 +2323,13 @@ async function openDeals(body, title) {
   $("#drawerTitle").textContent = title || "Сделки";
   $("#drawerSum").textContent = "";
   $("#drawerBody").innerHTML = `<div class="deal-detail"><div class="muted-note">Загружаем сделки…</div></div>`;
-  const { res, json } = await api("/api/deals", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ...filterBody(), ...body }),
-  });
-  if (state.sessionLost) return;
+  const requestId = ++drawerRequestId;
+  const payload = JSON.stringify({ ...filterBody(), ...body });
+  const result = await requestDrawerData(payload, requestId);
+
+  if (!result || state.sessionLost || requestId !== drawerRequestId) return;
+
+  const { res, json } = result;
   if (!res.ok) {
     $("#drawerBody").innerHTML = `<div class="deal-detail"><div class="muted-note">${esc(json?.error || "Не удалось получить сделки")}</div></div>`;
     return;
@@ -2291,12 +2365,27 @@ async function openDeals(body, title) {
 
 async function openDealDetail(id) {
   if (state.sessionLost) return;
-  const { res, json } = await api("/api/deals", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ...filterBody(), mode: "ids", ids: [Number(id)] }),
+  drawer.hidden = false;
+
+  const requestId = ++drawerRequestId;
+  const payload = JSON.stringify({
+    ...filterBody(), mode: "ids", ids: [Number(id)]
   });
-  if (state.sessionLost) return;
+
+  $("#drawerSum").textContent = "";
+  $("#drawerBody").textContent = "Данные ещё готовятся.";
+
+  const result = await requestDrawerData(payload, requestId);
+
+  if (!result || state.sessionLost || requestId !== drawerRequestId) return;
+
+  const { res, json } = result;
+
+  if (!res.ok) {
+    $("#drawerBody").textContent =
+      json?.error || ("HTTP " + res.status);
+    return;
+  }
   const deal = json?.rows?.[0];
   drawer.hidden = false;
   $("#drawerKicker").textContent = "Сделка";
@@ -2329,6 +2418,7 @@ async function openDealDetail(id) {
 }
 
 function closeDrawer() {
+  drawerRequestId++;
   drawer.hidden = true;
 }
 
