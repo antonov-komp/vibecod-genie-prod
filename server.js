@@ -5,7 +5,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import * as A from "./lib/analytics.js";
-import { loadDealAggregates, aggregateTotals, readDealAggregate, buildAggregateFilter } from "./lib/deal-aggregate.js";
+import { aggregateTotals, readDealAggregate, buildAggregateFilter } from "./lib/deal-aggregate.js";
+import { loadDealAggregates } from "./lib/outcome-summary.js";
 import {
   AccessError,
   MAX_BINDINGS,
@@ -1575,14 +1576,26 @@ export const server = http.createServer(async (req, res) => {
       // Агрегаты независимы от медленной выборки и не ждут её.
       const aggregateScreen=screen==="01"||screen==="04";
       const detail = ensureDetail(snapshot,portal,snap,filters,screen,{},settingsVersion);
+      const aggregateContext = async () => {
+        if (snapshot.invalid) throw snapshot.invalid;
+        if (!identity.isAdmin &&
+            (await settingsStore.state()).version !== settingsVersion) {
+          throw new PortalError("context_changed", "settings changed", 409);
+        }
+      };
+
+      const guardedRead = method => async (...args) => {
+        await aggregateContext();
+        const answer = await portal[method](...args);
+        await aggregateContext();
+        return answer;
+      };
+
       const aggregate = aggregateScreen
-        ? await loadDealAggregates({ post: async (...args) => {
-          if (snapshot.invalid) throw snapshot.invalid;
-          if(!identity.isAdmin&&(await settingsStore.state()).version!==settingsVersion)throw new PortalError("context_changed","settings changed",409);
-          const answer = await portal.post(...args);
-          if (snapshot.invalid) throw snapshot.invalid;
-          return answer;
-        } }, scoped, filters) : null;
+        ? await loadDealAggregates({
+          post: guardedRead("post"),
+          pagedResult: guardedRead("pagedResult")
+        }, scoped, filters) : null;
       if(!aggregateScreen)await detail.promise;
       if(snapshot.invalid)throw snapshot.invalid;
       if(!aggregateScreen&&detail.error){if(!(await contextCurrent())){if(snapshot.invalid)throw snapshot.invalid;return;}throw detail.error;}

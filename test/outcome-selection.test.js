@@ -1,0 +1,167 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { resolveOutcomeIds } from "../lib/outcome-selection.js";
+import { PortalError } from "../lib/portal.js";
+
+const range = {
+  from: new Date("2026-12-01T00:00:00Z"),
+  to: new Date("2026-12-31T23:59:59Z"),
+  prevFrom: new Date("2026-11-01T00:00:00Z"),
+  prevTo: new Date("2026-11-30T23:59:59Z")
+};
+
+const selection = { filter: { categoryId: 7, assignedById: 2 } };
+
+const deal = (id, closedAt, semantic = "S", more = {}) => ({
+  id, closedAt, categoryId: 7, assignedById: 2,
+  stageSemanticId: semantic,
+  updatedAt: closedAt,
+  ...more
+});
+
+const event = (ownerId, createdAt, semantic = "S") => ({
+  ownerId, createdAt,
+  categoryId: 7, stageSemanticId: semantic
+});
+
+function fixture(deals, history) {
+  const calls = [];
+
+  const matches = (row, filter) =>
+    Object.entries(filter).every(([key, condition]) => {
+      const actual = row[key];
+
+      if (condition?.$in) return condition.$in.includes(actual);
+
+      if (condition?.$gte) {
+        return actual &&
+          actual >= condition.$gte &&
+          actual <= condition.$lte;
+      }
+
+      return actual === condition;
+    });
+
+  const portal = {
+    async pagedResult(path, options) {
+      calls.push({ path, options });
+      let rows;
+
+      if (path === "/stage-history") {
+        const { entityType, createdAfter, createdBefore, ...filter } = options.params;
+
+        rows = history.filter(h =>
+          matches(h, filter) &&
+          (!createdAfter || h.createdAt >= createdAfter) &&
+          (!createdBefore || h.createdAt <= createdBefore)
+        );
+      } else {
+        rows = deals.filter(d => matches(d, options.body.filter));
+      }
+
+      return { rows, quality: { complete: true } };
+    }
+  };
+
+  return { calls, portal };
+}
+
+test("CR-03: original sales date and fallback", async () => {
+  const { portal } = fixture([
+    deal(1, "2026-12-01T12:00:00.000Z"),
+    deal(2, "2026-12-02T12:00:00.000Z"),
+    deal(3, "2026-12-03T12:00:00.000Z")
+  ], [
+    event(1, "2026-11-30T12:00:00.000Z"),
+    event(2, "2026-12-02T12:00:00.000Z")
+  ]);
+
+  const result = await resolveOutcomeIds(portal, selection, range);
+
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.current.S.sort(), [2, 3]);
+  assert.deepEqual(result.previous.S, [1]);
+});
+
+test("CR-03: repeated success after period is excluded", async () => {
+  const { portal } = fixture([
+    deal(1, "2026-12-03T12:00:00.000Z")
+  ], [
+    event(1, "2026-12-03T12:00:00.000Z"),
+    event(1, "2027-01-03T12:00:00.000Z")
+  ]);
+
+  const result = await resolveOutcomeIds(portal, selection, range);
+
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.current.S, []);
+});
+
+test("CR-03: older history prevents incorrect closedAt fallback", async () => {
+  const { portal } = fixture([
+    deal(1, "2026-12-03T12:00:00.000Z")
+  ], [
+    event(1, "2026-10-03T12:00:00.000Z")
+  ]);
+
+  const result = await resolveOutcomeIds(portal, selection, range);
+
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.current.S, []);
+});
+
+test("CR-03: current scope and current semantics", async () => {
+  const { portal } = fixture([
+    deal(1, "2026-12-03T12:00:00.000Z"),
+    deal(2, "2026-12-03T12:00:00.000Z", "S", { assignedById: 9 }),
+    deal(3, "2026-12-03T12:00:00.000Z", "P")
+  ], [
+    event(1, "2026-12-03T12:00:00.000Z"),
+    event(2, "2026-12-03T12:00:00.000Z"),
+    event(3, "2026-12-03T12:00:00.000Z")
+  ]);
+
+  const result = await resolveOutcomeIds(portal, selection, range);
+
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.current.S, [1]);
+});
+
+test("CR-03: failure can fall back to updatedAt", async () => {
+  const { portal } = fixture([
+    deal(1, null, "F", {
+      updatedAt: "2026-12-04T12:00:00.000Z"
+    })
+  ], []);
+
+  const result = await resolveOutcomeIds(portal, selection, range);
+
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.current.F, [1]);
+});
+
+test("CR-03: incomplete history never becomes exact result", async () => {
+  const portal = {
+    async pagedResult() {
+      return { rows: [], quality: { complete: false } };
+    }
+  };
+
+  const result = await resolveOutcomeIds(portal, selection, range);
+
+  assert.equal(result.complete, false);
+  assert.equal(result.reason, "outcome_source_incomplete");
+});
+
+test("CR-03: access denial must propagate", async () => {
+  const portal = {
+    async pagedResult() {
+      throw new PortalError("access_denied", "test", 403);
+    }
+  };
+
+  await assert.rejects(
+    resolveOutcomeIds(portal, selection, range),
+    { status: 403 }
+  );
+});

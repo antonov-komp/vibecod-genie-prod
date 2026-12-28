@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createPortalClient, PortalError } from "../lib/portal.js";
-import { aggregateTotals, buildAggregateFilter, loadDealAggregates, readDealAggregate } from "../lib/deal-aggregate.js";
+import { aggregateTotals, buildAggregateFilter, readDealAggregate } from "../lib/deal-aggregate.js";
+import { loadDealAggregates } from "../lib/outcome-summary.js";
 import { createPlanStore } from "../lib/plans.js";
 import { createSettingsStore, SettingsConflict } from "../lib/settings.js";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -16,28 +17,105 @@ const answer = (groups, more = {}) => {
 const range = { from: new Date("2026-12-01"), to: new Date("2026-12-24"), prevFrom: new Date("2026-11-07"), prevTo: new Date("2026-11-30") };
 const snap = { departments: [{ id: "9", userIds:[1,2] }], quality: { sources:{users:{complete:true},departments:{complete:true}} } };
 
-test("R2: запросы с пересечением разрешённых воронок, отдела, сотрудника и периода", async () => {
+test("R2: outcome IDs preserve portal scope and aggregation contract", async () => {
   const calls = [];
-  const result = await loadDealAggregates({ post: async (path, body) => {
-    calls.push([path,body]);
-    return body.filter.stageSemanticId === "P"
-      ? answer([group("BYN", 3, 200, {categoryId:7, stageId:"C7:NEW"})])
-      : answer([group("BYN", 2, 100, {stageSemanticId:"S"}),group("BYN", 1, 10, {stageSemanticId:"F"})]);
-  } }, snap, { categoryId:null, managerId:2, departmentId:"9", allowedCategories:new Set([7,8]), range });
-  assert.equal(calls.length,3);
-  for (const [path,body] of calls) {
-    assert.equal(path,"/deals/aggregate");
-    assert.deepEqual(body.filter.categoryId,{$in:[7,8]});
-    assert.equal(body.filter.assignedById,2);
+
+  const rows = [
+    {id: 1, stageSemanticId:"S", closedAt:"2026-12-03T00:00:00.000Z"},
+    {id: 2, stageSemanticId:"S", closedAt:"2026-12-04T00:00:00.000Z"},
+    {id: 3, stageSemanticId:"F", closedAt:"2026-12-05T00:00:00.000Z"},
+    {id: 4, stageSemanticId:"S", closedAt:"2026-11-10T00:00:00.000Z"},
+    {id: 5, stageSemanticId:"F", closedAt:"2026-11-11T00:00:00.000Z"}
+  ].map(d => ({
+    ...d, categoryId:7, assignedById:2, updatedAt:d.closedAt
+  }));
+
+  const match = (row, filter) =>
+    Object.entries(filter).every(([key, condition]) => {
+      if (condition?.$in) return condition.$in.includes(row[key]);
+      if (condition?.$gte) return row[key] >= condition.$gte &&
+        row[key] <= condition.$lte;
+      return row[key] === condition;
+    });
+
+  const portal = {
+    async pagedResult(path, options) {
+      const result = path === "/stage-history"
+        ? []
+        : rows.filter(row => match(row, options.body.filter));
+
+      return {
+        rows: result,
+        quality: {complete:true}
+      };
+    },
+    async post(path, body) {
+      calls.push([path, body]);
+      const semantic = body.filter.stageSemanticId;
+
+      if (semantic === "P") {
+        return answer([group("BYN", 3, 200, {
+          categoryId:7, stageId:"C7:NEW"
+        })]);
+      }
+
+      const count = body.filter.id.$in.length;
+
+      return answer([group(
+        "BYN", count, count * (semantic === "S" ? 50 : 10),
+        {stageSemanticId:semantic}
+      )]);
+    }
+  };
+
+  const result = await loadDealAggregates(portal, snap, {
+    categoryId:null, managerId:2, departmentId:"9",
+    allowedCategories:new Set([7,8]), range
+  });
+
+  assert.equal(calls.length, 5);
+
+  for (const [path, body] of calls) {
+    assert.equal(path, "/deals/aggregate");
+    assert.deepEqual(body.filter.categoryId, {$in:[7,8]});
+    assert.equal(body.filter.assignedById, 2);
     assert.ok(body.groupBy.includes("currency"));
+    assert.equal(body.filter.closedAt, undefined);
   }
-  assert.deepEqual(calls[0][1].filter.closedAt,{$gte:range.from.toISOString(),$lte:range.to.toISOString()});
-  assert.deepEqual(calls[1][1].filter.closedAt,{$gte:range.prevFrom.toISOString(),$lte:range.prevTo.toISOString()});
-  assert.equal(calls[2][1].filter.closedAt,undefined);
-  assert.equal(result.quality.complete,true);
-  assert.equal(result.won.count,2);
-  assert.equal(result.won.avg,50);
-  assert.equal(result.open.sum,200);
+
+  assert.deepEqual(calls[0][1].filter.id, {$in:[1,2]});
+  assert.deepEqual(calls[1][1].filter.id, {$in:[3]});
+  assert.deepEqual(calls[2][1].filter.id, {$in:[4]});
+  assert.deepEqual(calls[3][1].filter.id, {$in:[5]});
+
+  assert.equal(result.quality.complete, true);
+  assert.equal(result.won.count, 2);
+  assert.equal(result.won.avg, 50);
+  assert.equal(result.prevWon.count, 1);
+  assert.equal(result.open.sum, 200);
+});
+
+test("R2: incomplete outcome history leaves revenue unknown", async () => {
+  const portal = {
+    async pagedResult() {
+      return {rows:[], quality:{complete:false}};
+    },
+    async post(path, body) {
+      assert.equal(body.filter.stageSemanticId, "P");
+      return answer([group("BYN", 1, 200, {
+        categoryId:7, stageId:"C7:NEW"
+      })]);
+    }
+  };
+
+  const result = await loadDealAggregates(portal, snap, {
+    categoryId:7, allowedCategories:new Set([7]), range
+  });
+
+  assert.equal(result.quality.complete, false);
+  assert.equal(result.won.count, null);
+  assert.equal(result.won.sum, null);
+  assert.equal(result.open.sum, 200);
 });
 
 test("R2: пустое пересечение и неполный справочник не расширяют запрос", async () => {
@@ -79,7 +157,7 @@ test("R2Q: truncated, несовпадение количества, неизв�
 });
 test("R2: отказ доступа прерывает серию агрегатов", async()=>{
   let calls=0;
-  const portal={post:async()=>{calls++;throw new PortalError("access_denied","test",403);}};
+  const portal={pagedResult:async()=>{calls++;throw new PortalError("access_denied","test",403);}};
   await assert.rejects(loadDealAggregates(portal,snap,{allowedCategories:new Set([7]),range}),{status:403});
   assert.equal(calls,1);
 });
@@ -144,7 +222,7 @@ test("планы: конкурентные create/copy/update/remove, прове
     assert.equal(rows.length,21);
     assert.equal(rows.find(p=>p.id===2).target,500);
     assert.equal(rows.some(p=>p.id===3),false);
-  } finally {await rm(dir,{recursive:true,force:true});}
+  } finally {await rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100});}
 });
 test("настройки: две записи с одной версией, обязательная версия и журнал после перезапуска",async()=>{
   const dir=await mkdtemp(join(tmpdir(),"pult-settings-race-"));
@@ -161,5 +239,5 @@ test("настройки: две записи с одной версией, об
     assert.equal((await reopened.state()).version,2);
     assert.equal((await reopened.list()).length,1);
     assert.equal((await reopened.log()).length,1);
-  } finally {await rm(dir,{recursive:true,force:true});}
+  } finally {await rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100});}
 });

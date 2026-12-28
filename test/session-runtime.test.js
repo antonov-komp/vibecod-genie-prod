@@ -119,19 +119,70 @@ test("HTTP: реальные маршруты под двумя сотрудни
       const body = JSON.parse(init.body);
       assert.equal(body.filter.categoryId, 7);
       const active = body.filter.stageSemanticId === "P";
-      const count = active ? 1 : 0;
-      return response({ count, meta: {truncated:false,totalRecords:count,recordsProcessed:count},
-        groups: active ? [{categoryId:7,stageId:"C7:NEW",currency:"RUB",count:1,aggregates:{amount:{sum:userId*1000}}}] : [] });
+      const won = body.filter.stageSemanticId === "S" &&
+        body.filter.id?.$in?.includes(userId*100+1);
+      const count = active || won ? 1 : 0;
+      return response({
+        count,
+        meta: {truncated:false,totalRecords:count,recordsProcessed:count},
+        groups: active
+          ? [{categoryId:7,stageId:"C7:NEW",currency:"RUB",count:1,aggregates:{amount:{sum:userId*1000}}}]
+          : won
+            ? [{stageSemanticId:"S",currency:"RUB",count:1,aggregates:{amount:{sum:userId*100}}}]
+            : []
+      });
     }
     if (path === "/deals/search") {
-      if (gate && token === gate.token) { gate.entered(); await gate.promise; }
-      const {filter}=JSON.parse(init.body);
+      const {filter,select}=JSON.parse(init.body);
+      if (gate && token === gate.token && select?.includes("title")) {
+        gate.entered();
+        await gate.promise;
+      }
       assert.equal(filter.categoryId,7);
       const deal={id:userId*100,title:"Deal-"+userId,categoryId:7,stageId:"C7:NEW",stageSemanticId:"P",amount:userId*1000,assignedById:userId,companyId:userId,createdAt:date,updatedAt:date,currency:"RUB"};
       const match=(v,condition)=>condition===undefined||(typeof condition==="object"?condition.$in?.includes(v):v===condition);
-      return response(filter.closedAt||!match(deal.stageSemanticId,filter.stageSemanticId)||!match(deal.id,filter.id)||!match(deal.assignedById,filter.assignedById)?[]:[deal]);
+      const won = {
+        ...deal,
+        id: userId*100+1,
+        title: "Won-"+userId,
+        stageId: "C7:WON",
+        stageSemanticId: "S",
+        closedAt: date,
+        amount: userId*100
+      };
+
+      const rows = [{...deal, closedAt:null}, won];
+
+      const dateMatches = (value, condition) =>
+        !condition || (value &&
+          value >= condition.$gte && value <= condition.$lte);
+
+      return response(rows.filter(row =>
+        match(row.stageSemanticId,filter.stageSemanticId) &&
+        match(row.id,filter.id) &&
+        match(row.assignedById,filter.assignedById) &&
+        dateMatches(row.closedAt,filter.closedAt) &&
+        dateMatches(row.updatedAt,filter.updatedAt) &&
+        dateMatches(row.createdAt,filter.createdAt)
+      ));
     }
-    if(path==="/stage-history"){assert.ok(url.searchParams.has("categoryId")||url.searchParams.has("ownerId"));return response([{ownerId:userId*100,stageId:"C7:NEW",stageSemanticId:"P",createdAt:date,categoryId:7}]);}
+    if(path==="/stage-history"){
+      const params=url.searchParams;
+      assert.ok(params.has("categoryId")||params.has("ownerId"));
+
+      const events=[
+        {id:userId*1000,ownerId:userId*100,stageId:"C7:NEW",stageSemanticId:"P",createdAt:date,categoryId:7},
+        {id:userId*1000+1,ownerId:userId*100+1,stageId:"C7:WON",stageSemanticId:"S",createdAt:date,categoryId:7}
+      ];
+
+      return response(events.filter(row =>
+        (!params.has("ownerId")||row.ownerId===Number(params.get("ownerId"))) &&
+        (!params.has("categoryId")||row.categoryId===Number(params.get("categoryId"))) &&
+        (!params.has("stageSemanticId")||row.stageSemanticId===params.get("stageSemanticId")) &&
+        (!params.has("createdAfter")||row.createdAt>=params.get("createdAfter")) &&
+        (!params.has("createdBefore")||row.createdAt<=params.get("createdBefore"))
+      ));
+    }
     if(path==="/activities/search"){const {filter}=JSON.parse(init.body);assert.ok(filter.ownerId);return response(filter.completed?[]:[{id:userId,ownerId:userId*100,createdAt:date,subject:"private-"+userId,completed:false}]);}
     if(path==="/companies/search"){const {filter}=JSON.parse(init.body);assert.ok(filter.id);return response([{id:userId,title:"Company-"+userId}]);}
     throw Error("unexpected endpoint "+path);
@@ -172,8 +223,16 @@ test("HTTP: реальные маршруты под двумя сотрудни
       assert.equal(screen.status,200,"screen "+n);
       if (n===1 || n===4) {
         assert.equal(screen.json.aggregateQuality.complete,true);
+        assert.equal(
+          screen.json.aggregateQuality.method,
+          "latest_stage_transition_with_verified_fallback"
+        );
+        if (n===1) assert.equal(screen.json.kpi.revenue, id*100);
         assert.equal(n===1 ? screen.json.active.sum : screen.json.totals.activeSum,id*1000);
       }
+      if (n===2) assert.equal(screen.json.kpi.revenue, id*100);
+      if (n===3) assert.equal(screen.json.revenue.fact, id*100);
+      if (n===4) assert.equal(screen.json.totals.successSum, id*100);
       assert.ok(!JSON.stringify(screen.json).includes("987654321"));
       assert.ok(!JSON.stringify(screen.json).includes("Deal-"+(3-id)));
     }
