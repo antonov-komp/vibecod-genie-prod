@@ -128,3 +128,26 @@ test("пагинация выявляет повторный ID при неус�
     assert.equal(answer.quality.reason,"duplicate_page_record");assert.equal(answer.rows.length,1);
   } finally{globalThis.fetch=old;}
 });
+
+
+test("точечные выборки по ID запрашивают запас, чтобы полная страница не считалась row_limit", async () => {
+  const portal = { async pagedResult(path, options) {
+    const f = options.body?.filter ?? {};
+    let rows = [];
+    if (path === "/deals/search") rows = deals.filter(d => Object.entries(f).every(([k, v]) => match(d[k], v)));
+    if (path === "/stage-history") {
+      const p = options.params;
+      rows = events.filter(e => match(e.ownerId, p.ownerId) && match(e.categoryId, p.categoryId) &&
+        (!p.createdAfter || e.createdAt >= p.createdAfter) && (!p.createdBefore || e.createdAt <= p.createdBefore));
+    }
+    if (path === "/companies/search") rows = deals.map(d => ({ id: d.companyId, title: "company-" + d.companyId }))
+      .filter((d, i, a) => a.findIndex(x => x.id === d.id) === i).filter(d => match(d.id, f.id));
+    const limited = rows.slice(0, options.maxRows);
+    const full = limited.length >= options.maxRows && rows.length >= options.maxRows;
+    return { rows: limited, quality: { complete: !full, reason: full ? "row_limit" : null, received: limited.length, expected: null } };
+  } };
+  const result = await buildDetailSnapshot(portal, ref, filters, "02", {}, { now });
+  assert.equal(result.quality.sources.historyDeals.complete, true);
+  assert.equal(result.quality.sources.companies.complete, true);
+  assert.deepEqual(result.deals.map(d => d.id).sort((a, b) => a - b), [10, 12, 13]);
+});

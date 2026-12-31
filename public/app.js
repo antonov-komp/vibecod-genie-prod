@@ -430,7 +430,7 @@ async function loadScreen({ silent = false, attempt = 0 } = {}) {
   renderScreen();
   // Короткий повтор только для агрегатного ответа, пока фоновая
   // детализация конкретного экрана не завершилась. Смена фильтра отменяет показ.
-  if (json.freshness?.quality?.detailsPending && attempt < 30) {
+  if (json.freshness?.quality?.detailsPending && attempt < 60) {
     showState("Детализация догружается…", "info");
     setTimeout(() => {
       if (!state.sessionLost && requestId === state.requestId && !state.loading) {
