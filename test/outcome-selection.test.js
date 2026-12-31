@@ -193,5 +193,52 @@ test("CR-03: diagnostic detail identifies search mismatch field", async () => {
   const result = await resolveOutcomeIds(portal, selection, range);
   assert.equal(result.complete, false);
   assert.equal(result.reason, "outcome_search_mismatch");
-  assert.deepEqual(result.detail, { check: "closedAt", outside: "before" });
+  assert.deepEqual(result.detail, { check: "closedAt", outside: "before", kind: "closed_window" });
+});
+
+
+test("CR-03: date boundary rounding is tolerated and filtered locally", async () => {
+  const rows = [
+    { id: 5, categoryId: 7, assignedById: 2, stageSemanticId: "S", closedAt: "2026-12-10T00:00:00.000Z", updatedAt: "2026-12-10T00:00:00.000Z" },
+    { id: 6, categoryId: 7, assignedById: 2, stageSemanticId: "S", closedAt: "2027-01-02T00:00:00.000Z", updatedAt: "2027-01-02T00:00:00.000Z" }
+  ];
+  const portal = {
+    async pagedResult(path, options) {
+      if (path === "/stage-history") return { rows: [], quality: { complete: true } };
+      const cond = options.body.filter.stageSemanticId;
+      const semOk = (r) => cond === undefined || (typeof cond === "object" ? cond.$in.includes(r.stageSemanticId) : r.stageSemanticId === cond);
+      return { rows: rows.filter(semOk), quality: { complete: true } };
+    }
+  };
+  const result = await resolveOutcomeIds(portal, selection, range);
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.current.S, [5]);
+});
+
+test("CR-03: wide date window is read in shards when portal returns row_limit", async () => {
+  const all = [
+    { id: 5, categoryId: 7, assignedById: 2, stageSemanticId: "S", closedAt: "2026-12-10T00:00:00.000Z", updatedAt: "2026-12-10T00:00:00.000Z" },
+    { id: 7, categoryId: 7, assignedById: 2, stageSemanticId: "S", closedAt: "2026-12-20T00:00:00.000Z", updatedAt: "2026-12-20T00:00:00.000Z" }
+  ];
+  const calls = [];
+  const portal = {
+    async pagedResult(path, options) {
+      if (path === "/stage-history") return { rows: [], quality: { complete: true } };
+      const cond = options.body.filter.stageSemanticId;
+      const semOk = (r) => cond === undefined || (typeof cond === "object" ? cond.$in.includes(r.stageSemanticId) : r.stageSemanticId === cond);
+      const closed = options.body.filter.closedAt;
+      if (closed) {
+        calls.push(closed);
+        const spanDays = (Date.parse(closed.$lte) - Date.parse(closed.$gte)) / 86400000;
+        if (spanDays > 25) return { rows: [], quality: { complete: false, reason: "row_limit" } };
+        const inRange = (r) => r.closedAt >= closed.$gte && r.closedAt <= closed.$lte;
+        return { rows: all.filter(r => semOk(r) && inRange(r)), quality: { complete: true } };
+      }
+      return { rows: [], quality: { complete: true } };
+    }
+  };
+  const result = await resolveOutcomeIds(portal, selection, range);
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.current.S.sort((a, b) => a - b), [5, 7]);
+  assert.ok(calls.length >= 3);
 });

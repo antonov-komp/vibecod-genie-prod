@@ -7,7 +7,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 test("work-queue: TTL результатов и inline-ожидание не короче проекта", () => {
   assert.equal(READ_JOB_TTL_MS, 300000);
   assert.equal(DETAIL_TTL_MS, 300000);
-  assert.equal(INLINE_WAIT_MS, 10000);
+  assert.equal(INLINE_WAIT_MS, 4000);
 });
 
 test("work-queue: слоты держат лимит параллельности и переживают ошибку задачи", async () => {
