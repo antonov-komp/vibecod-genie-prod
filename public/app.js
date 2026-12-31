@@ -817,7 +817,7 @@ async function pollProgress() {
     if (json.progress) state.lastProgress = json.progress;
     updateChip({ builtAt: json.builtAt, ageMs: json.builtAt ? Date.now() - new Date(json.builtAt).getTime() : null, building: json.building });
 
-    if (json.ready || (json.referenceReady && ["01","04"].includes(state.screen))) {
+    if (json.ready || (json.referenceReady && ["01","02","03","04"].includes(state.screen))) {
       stopPolling();
       setFiltersLocked(false);
       if (await loadMeta()) {
@@ -2136,22 +2136,34 @@ function screen12(data) {
 
 // ---------- рендер ----------
 function renderAggregatePending(data) {
-  const won = data.screen === "01" ? data.kpi.salesCount : data.totals.success;
-  const revenue = data.screen === "01" ? data.kpi.revenue : data.totals.successSum;
-  const count = data.screen === "01" ? data.active.count : data.totals.activeCount;
-  const activeSum = data.screen === "01" ? data.active.sum : data.totals.activeSum;
-  const stages = data.funnel ?? data.stages ?? [];
-  const money = data.moneyByCurrency ?? {};
   const currency = state.meta?.currency ?? "RUB";
+  const money = data.moneyByCurrency ?? {};
+  const stages = data.funnel ?? data.stages ?? [];
   const card = (label, value) => `<div class="kpi"><div class="kpi-label">${label}</div><div class="kpi-value">${value}</div></div>`;
-  return `<div class="kpi-row">${card("Выручка", fmtAggregateMoney(revenue, money.won, currency))}
-    ${card("Успешных закрытий", fmtNum(won))}
-    ${card("Активных сделок", fmtNum(count))}
-    ${card("Сумма активных", fmtAggregateMoney(activeSum, money.active, currency))}</div>
-    <div class="panel"><div class="panel-head"><h2 class="panel-title">Рабочие стадии</h2></div>
+  let cards;
+  if (data.screen === "01") {
+    cards = card("Выручка", fmtAggregateMoney(data.kpi?.revenue, money.won, currency)) +
+      card("Успешных закрытий", fmtNum(data.kpi?.salesCount)) +
+      card("Активных сделок", fmtNum(data.active?.count)) +
+      card("Сумма активных", fmtAggregateMoney(data.active?.sum, money.active, currency));
+  } else if (data.screen === "02") {
+    cards = card("Выручка", fmtAggregateMoney(data.kpi?.revenue, money.won, currency)) +
+      card("Успешных закрытий", fmtNum(data.kpi?.count)) +
+      card("Средний чек", fmtAggregateMoney(data.kpi?.avg, money.won, currency));
+  } else if (data.screen === "03") {
+    cards = card("Факт выручки", fmtAggregateMoney(data.revenue?.fact, money.won, currency)) +
+      card("Факт продаж", fmtNum(data.count?.fact));
+  } else {
+    cards = card("Выручка", fmtAggregateMoney(data.totals?.successSum, money.won, currency)) +
+      card("Успешных закрытий", fmtNum(data.totals?.success)) +
+      card("Активных сделок", fmtNum(data.totals?.activeCount)) +
+      card("Сумма активных", fmtAggregateMoney(data.totals?.activeSum, money.active, currency));
+  }
+  return `<div class="kpi-row">${cards}</div>
+    ${stages.length ? `<div class="panel"><div class="panel-head"><h2 class="panel-title">Рабочие стадии</h2></div>
       <div class="funnel-list">${stages.map(stage => barRow(stage.name, stage.count ?? 0,
         Math.max(1,...stages.map(s => s.count ?? 0)), `${fmtNum(stage.count)} · ${fmtAggregateMoney(stage.sum, stage.currencies, currency)}`)).join("")}</div>
-    </div>`;
+    </div>` : ""}`;
 }
 
 function qualityNotice(data) {
@@ -3432,7 +3444,7 @@ async function init() {
     building: json?.building,
     progress: json?.progress ?? null,
   });
-  if (json?.ready || (json?.referenceReady && ["01","04"].includes(state.screen))) {
+  if (json?.ready || (json?.referenceReady && ["01","02","03","04"].includes(state.screen))) {
     setFiltersLocked(false);
     if (await loadMeta()) {
       await loadScreen();

@@ -64,3 +64,19 @@ test("экран не выдаёт неполный агрегат за ноль
   assert.match(context.renderAggregatePending(data),/н\/д/);
   assert.match(context.renderAggregatePending(data),/BYN.*USD/);
 });
+
+test("pending-агрегаты экранов 02 и 03 показывают KPI без ошибок", () => {
+  const {context}=harness(()=>Promise.resolve(reply(200,{})));
+  const s02={screen:"02",aggregateQuality:{complete:true},freshness:{quality:{detailsPending:true}},
+    kpi:{revenue:29736,count:2,avg:14868},moneyByCurrency:{won:{RUB:29736},prevWon:{RUB:8820}}};
+  const html02=context.renderAggregatePending(s02);
+  assert.match(html02,/Выручка/);
+  assert.match(html02,/Средний чек/);
+  assert.match(html02,/Успешных закрытий/);
+  const s03={screen:"03",aggregateQuality:{complete:true},freshness:{quality:{detailsPending:true}},
+    revenue:{fact:29736},count:{fact:2},moneyByCurrency:{won:{RUB:29736}}};
+  const html03=context.renderAggregatePending(s03);
+  assert.match(html03,/Факт выручки/);
+  assert.match(html03,/Факт продаж/);
+  assert.ok(!(html02+html03).includes("undefined"));
+});
