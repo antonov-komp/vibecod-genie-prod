@@ -143,3 +143,36 @@ test("CR-02: authorization errors propagate", async () => {
     { status: 403 }
   );
 });
+
+
+test("CR-02: aggregate splits batch when portal caps id filter", async () => {
+  const calls = [];
+  const portal = {
+    async post(path, body) {
+      const ids = body.filter.id.$in;
+      calls.push(ids.length);
+      if (ids.length > 4) {
+        return {
+          payload: {
+            count: 0, groups: [],
+            meta: { truncated: false, totalRecords: 0, recordsProcessed: 0 }
+          }
+        };
+      }
+      const count = ids.length;
+      return {
+        payload: {
+          count,
+          groups: [{ stageSemanticId: body.filter.stageSemanticId, currency: "BYN", count, aggregates: { amount: { sum: count * 100 } } }],
+          meta: { truncated: false, totalRecords: count, recordsProcessed: count }
+        }
+      };
+    }
+  };
+  const ids = Array.from({ length: 6 }, (_, i) => i + 1);
+  const result = await readOutcomeAggregate(portal, { filter: {} }, ids, "S");
+  assert.equal(result.complete, true);
+  assert.equal(result.count, 6);
+  assert.equal(result.groups[0].sum, 600);
+  assert.ok(calls.length > 1);
+});

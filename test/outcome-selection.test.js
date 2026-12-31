@@ -242,3 +242,33 @@ test("CR-03: wide date window is read in shards when portal returns row_limit", 
   assert.deepEqual(result.current.S.sort((a, b) => a - b), [5, 7]);
   assert.ok(calls.length >= 3);
 });
+
+
+test("CR-03: candidate search splits batches when portal caps id filter", async () => {
+  const rows = Array.from({ length: 6 }, (_, i) => deal(100 + i, "2026-12-10T00:00:00.000Z"));
+  const events = rows.map((d) => event(d.id, "2026-12-10T00:00:00.000Z"));
+  const portal = {
+    async pagedResult(path, options) {
+      if (path === "/stage-history") {
+        const ownerId = options.params?.ownerId;
+        const semantic = options.params?.stageSemanticId;
+        const rowsFor = events.filter((e) =>
+          (ownerId === undefined || e.ownerId === ownerId) &&
+          (semantic === undefined || e.stageSemanticId === semantic));
+        return { rows: rowsFor, quality: { complete: true } };
+      }
+      const filter = options.body.filter;
+      const ids = filter.id?.$in;
+      if (ids && ids.length > 4) return { rows: [], quality: { complete: false, reason: "row_limit" } };
+      const sem = filter.stageSemanticId;
+      const semOk = (r) => sem === undefined || (typeof sem === "object" ? sem.$in.includes(r.stageSemanticId) : r.stageSemanticId === sem);
+      return {
+        rows: rows.filter((r) => (!ids || ids.includes(r.id)) && semOk(r)),
+        quality: { complete: true }
+      };
+    }
+  };
+  const result = await resolveOutcomeIds(portal, selection, range);
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.current.S.sort((a, b) => a - b), [100, 101, 102, 103, 104, 105]);
+});
