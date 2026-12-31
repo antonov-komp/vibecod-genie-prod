@@ -28,3 +28,17 @@
 - [ ] `accessPolicy` опубликованного приложения — из карточки приложения на платформе (в `/me` не возвращается).
 - [ ] Два скриншота интерфейса под двумя сотрудниками с разными правами на сделки одной воронки.
 - [ ] Сверить полный список `scopes` из `/v1/me`: код требует `crm`, `user`, `department`; полный перечень ключа приложения ещё не выгружался.
+
+## 4. Обезличенный ответ GET /v1/me ключа опубликованного приложения (31.12.2026)
+
+Получено сервером приложения при проверке политики ключа (`verifyPortalIdentity` в `lib/portal-auth.js`): тот же ответ `GET /v1/me` с ключом `VIBE_APP_KEY`, без ключа, Bearer-сессии и домена портала. Администратор видит эти поля в `GET /api/health` → `keyPolicy` (коммит `38d495c`).
+
+```json
+{
+  "type": "oauth_app",
+  "accessMode": "READONLY",
+  "scopes": ["ai_admin","biconnector","bizproc","bizprocdesigner","booking","calendar","call","catalog","contact_center","crm","delivery","department","disk","documentgenerator","entity","humanresources","im","imbot","imconnector","imopenlines","landing","lists","log","mail","main","note","pay_system","placement","sale","sign.b2e","sonet_group","task","tasks","telephony","timeman","user","user.userfield","user_basic","user_brief","userfieldconfig","vibe:ai","vibe:infra","vibe:search","vote"]
+}
+```
+
+Код приложения использует только `crm`, `user`, `department`; `placement` нужен только при встраивании в меню (приложение открывается по прямой ссылке). Список `scopes` у ключа шире рекомендованного комиссией минимума — это права, выданные ключу на платформе; сужение выполняется в настройках ключа/приложения на платформе, не в коде. `accessPolicy` в `/v1/me` не возвращается — берётся из карточки приложения на платформе.
