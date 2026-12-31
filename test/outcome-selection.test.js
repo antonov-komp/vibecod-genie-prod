@@ -272,3 +272,43 @@ test("CR-03: candidate search splits batches when portal caps id filter", async 
   assert.equal(result.complete, true);
   assert.deepEqual(result.current.S.sort((a, b) => a - b), [100, 101, 102, 103, 104, 105]);
 });
+
+
+test("CR-03: candidate search asks headroom so a full page is not mistaken for row_limit", async () => {
+  const rows = Array.from({ length: 4 }, (_, i) => deal(200 + i, "2026-12-10T00:00:00.000Z"));
+  const events = rows.map((d) => event(d.id, "2026-12-10T00:00:00.000Z"));
+  let candidateCalls = 0;
+  const portal = {
+    async pagedResult(path, options) {
+      if (path === "/stage-history") {
+        const semantic = options.params?.stageSemanticId;
+        return {
+          rows: events.filter((e) => semantic === undefined || e.stageSemanticId === semantic),
+          quality: { complete: true }
+        };
+      }
+      const filter = options.body.filter;
+      const ids = filter.id?.$in;
+      if (ids) {
+        candidateCalls++;
+        // Portal marks a full page with hasMore and omits total, so a cap equal to
+        // the matching count is indistinguishable from truncation.
+        if (options.maxRows <= ids.length) {
+          return { rows: [], quality: { complete: false, reason: "row_limit" } };
+        }
+        return {
+          rows: rows.filter((r) => ids.includes(r.id)),
+          quality: { complete: true }
+        };
+      }
+      const sem = filter.stageSemanticId;
+      const semOk = (r) => sem === undefined ||
+        (typeof sem === "object" ? sem.$in.includes(r.stageSemanticId) : r.stageSemanticId === sem);
+      return { rows: rows.filter(semOk), quality: { complete: true } };
+    }
+  };
+  const result = await resolveOutcomeIds(portal, selection, range);
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.current.S.sort((a, b) => a - b), [200, 201, 202, 203]);
+  assert.equal(candidateCalls, 1);
+});
