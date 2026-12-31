@@ -225,8 +225,10 @@ test("HTTP: реальные маршруты под двумя сотрудни
     for(let n=1;n<=12;n++) {
       const screen=await req("/api/screen/"+String(n).padStart(2,"0")+"?categoryId=7",token);
       assert.equal(screen.status,200,"screen "+n);
-      if (n===1 || n===4) {
+      if ([1,2,3,4].includes(n)) {
         assert.equal(screen.json.aggregateQuality.complete,true);
+      }
+      if (n===1 || n===4) {
         assert.equal(
           screen.json.aggregateQuality.method,
           "latest_stage_transition_with_verified_fallback"
@@ -331,9 +333,13 @@ test("HTTP: реальные маршруты под двумя сотрудни
   const slowRoute = "/api/screen/02?categoryId=7";
 
   try {
+    // Основные KPI экрана 02 теперь из агрегата: экран отвечает 200 сразу,
+    // а гейт держит только фоновую детализацию.
     const pending = await req(slowRoute, slowToken);
-    assert.equal(pending.status, 202);
-    assert.equal(pending.json.kind, "detail_pending");
+    assert.equal(pending.status, 200);
+    assert.equal(pending.json.freshness.quality.detailsPending, true);
+    assert.equal(pending.json.kpi.revenue, 100);
+    assert.equal(pending.json.aggregateQuality.complete, true);
 
     const detailCalls = () => calls.filter(c =>
       c.token === slowToken &&
@@ -345,7 +351,8 @@ test("HTTP: реальные маршруты под двумя сотрудни
     assert.ok(beforeRetry > 0);
 
     const retry = await req(slowRoute, slowToken);
-    assert.equal(retry.status, 202);
+    assert.equal(retry.status, 200);
+    assert.equal(retry.json.freshness.quality.detailsPending, true);
     assert.equal(detailCalls(), beforeRetry);
 
     const queuedDetail1 = await req("/api/screen/09?categoryId=7", slowToken);
@@ -364,11 +371,12 @@ test("HTTP: реальные маршруты под двумя сотрудни
 
   for (let i = 0; i < 100; i++) {
     completed = await req(slowRoute, slowToken);
-    if (completed.status !== 202) break;
+    if (completed.status === 200 && completed.json.freshness?.quality?.detailsPending === false) break;
     await new Promise(resolve => setTimeout(resolve, 10));
   }
 
   assert.equal(completed.status, 200);
+  assert.equal(completed.json.freshness.quality.detailsPending, false);
   assert.equal(completed.json.kpi.revenue, 100);
 
   for (const extraRoute of ["/api/screen/09?categoryId=7", "/api/screen/10?categoryId=7"]) {

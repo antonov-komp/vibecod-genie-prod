@@ -711,7 +711,7 @@ async function screen01(snap, filters, now, snapshot, aggregate) {
   };
 }
 
-async function screen02(snap, filters, now, snapshot) {
+async function screen02(snap, filters, now, snapshot, aggregate) {
   const deals = filterDeals(snap, filters);
   const sales = A.salesInPeriod(deals, filters.range, snap.successEntryByDeal);
   const prevSales = A.salesInPeriod(
@@ -721,6 +721,11 @@ async function screen02(snap, filters, now, snapshot) {
   );
   const summary = A.summarizeSales(sales);
   const prev = A.summarizeSales(prevSales);
+  const { won, prevWon } = aggregate;
+  const avgDelta = won.avg === null || prevWon.avg === null ||
+    (won.currency && prevWon.currency && won.currency !== prevWon.currency)
+    ? null
+    : A.comparePeriods(won.avg, prevWon.avg);
 
   const byManager = A.groupSales(sales, (s) => s.assignedById).map((row) => ({
     managerId: row.key,
@@ -743,13 +748,16 @@ async function screen02(snap, filters, now, snapshot) {
     ...emptyContext(filters),
     screen: "02",
     freshness: freshness(snapshot),
+    aggregateQuality: aggregate.quality,
+    aggregateCurrency: { won: won.currency, prevWon: prevWon.currency },
+    moneyByCurrency: { won: won.currencies, prevWon: prevWon.currencies },
     kpi: {
-      revenue: summary.revenue,
-      revenueDelta: A.comparePeriods(summary.revenue, prev.revenue),
-      count: summary.count,
-      countDelta: A.comparePeriods(summary.count, prev.count),
-      avg: summary.avg,
-      avgDelta: A.comparePeriods(summary.avg, prev.avg),
+      revenue: won.sum,
+      revenueDelta: compareKnown(won, prevWon, true),
+      count: won.count,
+      countDelta: compareKnown(won, prevWon),
+      avg: won.avg,
+      avgDelta,
       median: summary.median,
       medianPrev: prev.median,
       max: summary.max,
@@ -767,12 +775,12 @@ async function screen02(snap, filters, now, snapshot) {
   };
 }
 
-async function screen03(snap, filters, now, snapshot) {
+async function screen03(snap, filters, now, snapshot, aggregate) {
   const deals = filterDeals(snap, filters);
   const sales = A.salesInPeriod(deals, filters.range, snap.successEntryByDeal);
-  const summary = A.summarizeSales(sales);
   const plans = (await planStore.list()).filter(plan => planVisibleInScope(plan, filters.scope));
   const funnelScope = filters.categoryId === null ? "ALL" : filters.categoryId;
+  const { won } = aggregate;
 
   const revenuePlan = A.budgetFact(plans, {
     metric: "REVENUE",
@@ -787,8 +795,8 @@ async function screen03(snap, filters, now, snapshot) {
     range: filters.range,
   });
 
-  const revenue = A.planFact({ plan: revenuePlan, fact: summary.revenue, range: filters.range, now });
-  const count = A.planFact({ plan: countPlan, fact: summary.count, range: filters.range, now });
+  const revenue = A.planFact({ plan: revenuePlan, fact: won.sum, range: filters.range, now });
+  const count = A.planFact({ plan: countPlan, fact: won.count, range: filters.range, now });
 
   const managerSales = A.groupSales(sales, (s) => s.assignedById);
   const managerFacts = new Map(managerSales.map((row) => [Number(row.key), row]));
@@ -836,6 +844,9 @@ async function screen03(snap, filters, now, snapshot) {
     ...emptyContext(filters),
     screen: "03",
     freshness: freshness(snapshot),
+    aggregateQuality: aggregate.quality,
+    aggregateCurrency: { won: won.currency },
+    moneyByCurrency: { won: won.currencies },
     plansPresent: Boolean(revenuePlan || countPlan),
     revenue,
     count,
@@ -1793,7 +1804,7 @@ export const server = http.createServer(async (req, res) => {
       }
       const scoped = scopedSnapshot(snap, scope);
       // Агрегаты независимы от медленной выборки и не ждут её.
-      const aggregateScreen=screen==="01"||screen==="04";
+      const aggregateScreen=["01","02","03","04"].includes(screen);
       const detail = ensureDetail(snapshot,portal,snap,filters,screen,{},settingsVersion,generation);
       let aggregate = null;
 
