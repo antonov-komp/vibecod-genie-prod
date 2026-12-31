@@ -42,6 +42,7 @@ const DETAIL_TTL_MS = Math.max(1000, Number(process.env.DETAIL_TTL_MS) || DEFAUL
 const READ_JOB_TTL_MS = Math.max(1000, Number(process.env.READ_JOB_TTL_MS) || DEFAULT_READ_JOB_TTL_MS);
 const INLINE_WAIT_MS = Math.max(10, Number(process.env.INLINE_WAIT_MS) || DEFAULT_INLINE_WAIT_MS);
 const DETAIL_CACHE_MAX = 16;
+const DETAIL_STALE_TTL_MS = Math.max(DETAIL_TTL_MS, Number(process.env.DETAIL_STALE_TTL_MS) || 20 * 60_000);
 const READ_JOB_MAX = 24;
 
 // Кто имеет право открывать приложение в iframe: платформа Вайбкода и сам портал.
@@ -196,43 +197,61 @@ function ensureDetail(snapshot, portal, reference, filters, screen, body, settin
   const key = detailCacheKey(screen,filters,body,settingsVersion);
   const now = Date.now();
   const existing=snapshot.details.get(key);
-  if(existing && (existing.pending || now-existing.at < (existing.error?RETRY_MS:DETAIL_TTL_MS))) return existing;
+  if(existing) {
+    if(existing.pending) return existing;
+    if(now-existing.at < (existing.error?RETRY_MS:DETAIL_TTL_MS)) return existing;
+    if(existing.refreshing) return existing;
+    if(existing.data && !existing.error && existing.generation===generation && now-existing.at < DETAIL_STALE_TTL_MS) {
+      // Устаревшая детализация отдаётся сразу, обновление идёт в фоне.
+      existing.refreshing = true;
+      existing.promise = scheduleWork(snapshot,"detail",() => runDetail(existing));
+      return existing;
+    }
+  }
   snapshot.details.delete(key);
-  for (const [k,v] of snapshot.details) if(!v.pending&&now-v.at>=DETAIL_TTL_MS)snapshot.details.delete(k);
+  for (const [k,v] of snapshot.details) {
+    if(v.pending||v.refreshing) continue;
+    const keepFor = v.data && !v.error && v.generation===generation ? DETAIL_STALE_TTL_MS : DETAIL_TTL_MS;
+    if(now-v.at>=keepFor) snapshot.details.delete(k);
+  }
   if(snapshot.details.size>=DETAIL_CACHE_MAX){
     let oldestKey=null, oldestAt=Infinity;
-    for (const [k,v] of snapshot.details) if(!v.pending&&v.at<oldestAt){oldestAt=v.at;oldestKey=k;}
+    for(const [k,v] of snapshot.details) if(!v.pending&&!v.refreshing&&v.at<oldestAt){oldestAt=v.at;oldestKey=k;}
     if(oldestKey!==null)snapshot.details.delete(oldestKey);
   }
-  const entry={pending:true,at:now,data:null,error:null,promise:null,generation};
+  const entry={pending:true,at:now,data:null,error:null,promise:null,generation,refreshing:false};
   snapshot.details.set(key,entry);
-  const check = () => {
-    if(snapshot.invalid)throw snapshot.invalid;
-    if(snapshot.generation!==generation||snapshot.details.get(key)!==entry)throw new PortalError("cache_expired","detail context changed",503);
-  };
-  const guarded={pagedResult:async(...args)=>{
-    check();
-    if(!snapshot.isAdmin&&(await settingsStore.state()).version!==settingsVersion)throw new PortalError("context_changed","settings changed",409);
-    const answer=await portal.pagedResult(...args);
-    check();
-    return answer;
-  }};
-  const run=async()=>{
+  entry.promise=scheduleWork(snapshot,"detail",() => runDetail(entry));
+  return entry;
+
+  async function runDetail(target) {
+    const check = () => {
+      if(snapshot.invalid)throw snapshot.invalid;
+      if(snapshot.generation!==generation||snapshot.details.get(key)!==target)throw new PortalError("cache_expired","detail context changed",503);
+    };
+    const guarded={pagedResult:async(...args)=>{
+      check();
+      if(!snapshot.isAdmin&&(await settingsStore.state()).version!==settingsVersion)throw new PortalError("context_changed","settings changed",409);
+      const answer=await portal.pagedResult(...args);
+      check();
+      return answer;
+    }};
     try {
       check();
       const data=await buildDetailSnapshot(guarded,scopedSnapshot(reference,filters.scope),filters,screen,body);
       check();
-      entry.data=data;
+      target.data=data;
+      target.error=null;
     } catch(error) {
-      entry.error=error;
+      // При фоновом обновлении сохраняем прежние данные, если они есть.
+      if(!target.data) target.error=error;
       if(isPortalAccessDenied(error))cache.deny(error,snapshot);
     } finally {
-      entry.pending=false;
-      entry.at=Date.now();
+      target.pending=false;
+      target.refreshing=false;
+      target.at=Date.now();
     }
-  };
-  entry.promise=scheduleWork(snapshot,"detail",run);
-  return entry;
+  }
 }
 async function waitForDetail(entry, timeoutMs = INLINE_WAIT_MS) {
   if (!entry.pending || timeoutMs <= 0) return;
@@ -268,21 +287,34 @@ function ensureReadJob(
   for (const [id, job] of jobs) {
     if (
       job.generation !== snapshot.generation ||
-      job.settingsVersion !== settingsVersion ||
-      (!job.pending && now - job.completedAt >= READ_JOB_TTL_MS)
+      job.settingsVersion !== settingsVersion
     ) {
       jobs.delete(id);
+      continue;
+    }
+    if (!job.pending && !job.refreshing) {
+      const keepFor = job.data !== null && !job.error ? DETAIL_STALE_TTL_MS : READ_JOB_TTL_MS;
+      if (now - job.completedAt >= keepFor) jobs.delete(id);
     }
   }
 
   const existing = jobs.get(key);
-  if (existing) return existing;
+  if (existing) {
+    if (existing.pending || existing.refreshing) return existing;
+    if (now - existing.completedAt < READ_JOB_TTL_MS) return existing;
+    if (existing.data !== null && !existing.error && now - existing.completedAt < DETAIL_STALE_TTL_MS) {
+      // Отдаём прежний результат сразу, пересчёт запускаем фоном.
+      existing.refreshing = true;
+      existing.promise = scheduleWork(snapshot, "read", () => runJob(existing));
+      return existing;
+    }
+  }
 
   if (jobs.size >= READ_JOB_MAX) {
     let oldestId = null;
     let oldestAt = Infinity;
     for (const [id, job] of jobs) {
-      if (!job.pending && job.completedAt < oldestAt) {
+      if (!job.pending && !job.refreshing && job.completedAt < oldestAt) {
         oldestAt = job.completedAt;
         oldestId = id;
       }
@@ -294,6 +326,7 @@ function ensureReadJob(
     generation,
     settingsVersion,
     pending: true,
+    refreshing: false,
     data: null,
     error: null,
     completedAt: 0,
@@ -301,56 +334,57 @@ function ensureReadJob(
   };
 
   jobs.set(key, entry);
+  entry.promise = scheduleWork(snapshot, "read", () => runJob(entry));
+  return entry;
 
-  async function check() {
-    if (snapshot.invalid) throw snapshot.invalid;
+  async function runJob(target) {
+    async function check() {
+      if (snapshot.invalid) throw snapshot.invalid;
 
-    if (
-      snapshot.generation !== generation ||
-      jobs.get(key) !== entry
-    ) {
-      throw new PortalError("cache_expired", "read context changed", 503);
-    }
-
-    if (
-      !snapshot.isAdmin &&
-      (await settingsStore.state()).version !== settingsVersion
-    ) {
-      throw new PortalError("context_changed", "settings changed", 409);
-    }
-  }
-
-  const guarded = Object.fromEntries(
-    ["post", "pagedResult"].map(method => [
-      method,
-      async (...args) => {
-        await check();
-        const result = await portal[method](...args);
-        await check();
-        return result;
+      if (
+        snapshot.generation !== generation ||
+        jobs.get(key) !== target
+      ) {
+        throw new PortalError("cache_expired", "read context changed", 503);
       }
-    ])
-  );
 
-  entry.promise = scheduleWork(snapshot, "read", async () => {
+      if (
+        !snapshot.isAdmin &&
+        (await settingsStore.state()).version !== settingsVersion
+      ) {
+        throw new PortalError("context_changed", "settings changed", 409);
+      }
+    }
+
+    const guarded = Object.fromEntries(
+      ["post", "pagedResult"].map(method => [
+        method,
+        async (...args) => {
+          await check();
+          const result = await portal[method](...args);
+          await check();
+          return result;
+        }
+      ])
+    );
+
     try {
       await check();
       const result = await work(guarded);
       await check();
-      entry.data = result;
+      target.data = result;
+      target.error = null;
     } catch (error) {
-      entry.error = error;
-
+      if (target.data === null) target.error = error;
       if (isPortalAccessDenied(error)) {
         cache.deny(error, snapshot);
       }
     } finally {
-      entry.pending = false;
-      entry.completedAt = Date.now();
+      target.pending = false;
+      target.refreshing = false;
+      target.completedAt = Date.now();
     }
-  });
-
-  return entry;
+  }
 }
 
 async function autoCategory(portal, snap, filters) {
