@@ -94,6 +94,8 @@ v24.24.0: результат одинаковый.
 
 ## 4. Фактический тип ключа, скоупы и проверка Git-истории
 
+> **Актуально на 31.12.2026:** раздел описывает историческую проверку локального личного ключа на baseline-коммите `33760ca` (`personal`, `READWRITE`, 40 скоупов). Рантайм приложения переведён на OAuth app key (`VIBE_APP_KEY`, `type=oauth_app`, `READONLY`, обязательные права `crm`, `user`, `department` подтверждаются проверкой `/me` и `/api/health`). Актуальное состояние и чек-лист артефактов для повторной сдачи — в [23-competence-resubmission-2026-12-31.md](23-competence-resubmission-2026-12-31.md).
+
 Владелец 22.12.2026 выполнил `git pull --ff-only` до коммита `6b931ec` и
 `node scripts/verify-key.mjs --me` на Windows PowerShell. Получен вывод:
 
