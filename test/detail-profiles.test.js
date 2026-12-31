@@ -151,3 +151,23 @@ test("точечные выборки по ID запрашивают запас,
   assert.equal(result.quality.sources.companies.complete, true);
   assert.deepEqual(result.deals.map(d => d.id).sort((a, b) => a - b), [10, 12, 13]);
 });
+
+
+test("когорты: до 3000 сделок-кандидатов истории читаются полностью", async () => {
+  const many = [];
+  for (let i = 0; i < 1501; i++) {
+    many.push({ id: 5000 + i, ownerId: 100000 + i, categoryId: 7, stageId: "C7:NEW", stageSemanticId: "P", createdAt: "2026-12-05T00:00:00.000Z" });
+  }
+  const portal = { async pagedResult(path, options) {
+    if (path === "/stage-history") {
+      const p = options.params;
+      const rows = many.filter(e => match(e.categoryId, p.categoryId) &&
+        (!p.ownerId || e.ownerId === p.ownerId) &&
+        (!p.createdAfter || e.createdAt >= p.createdAfter) && (!p.createdBefore || e.createdAt <= p.createdBefore));
+      return { rows: rows.slice(0, options.maxRows), quality: { complete: rows.length <= options.maxRows, reason: rows.length > options.maxRows ? "row_limit" : null, received: Math.min(rows.length, options.maxRows), expected: null } };
+    }
+    return { rows: [], quality: { complete: true, reason: null, received: 0, expected: 0 } };
+  } };
+  const result = await buildDetailSnapshot(portal, ref, filters, "05", {}, { now });
+  assert.equal(result.quality.sources.historyDeals?.complete, true);
+});
