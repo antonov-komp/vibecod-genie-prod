@@ -171,3 +171,25 @@ test("когорты: до 3000 сделок-кандидатов истории
   const result = await buildDetailSnapshot(portal, ref, filters, "05", {}, { now });
   assert.equal(result.quality.sources.historyDeals?.complete, true);
 });
+
+
+test("округление дат порталом: строка чуть вне окна отбрасывается без потери полноты", async () => {
+  const portal = { async pagedResult(path, options) {
+    if (path === "/deals/search") {
+      const f = options.body.filter;
+      if (f.stageSemanticId === "S" && f.closedAt) {
+        return { rows: [
+          { ...row(10, 7, 1, "S", { closedAt: "2026-12-08T00:00:00.000Z" }), createdAt: "2026-12-01T00:00:00.000Z" },
+          { ...row(19, 7, 1, "S", { closedAt: "2026-12-25T00:00:00.000Z" }), createdAt: "2026-12-01T00:00:00.000Z" }
+        ], quality: { complete: true, reason: null, received: 2, expected: null } };
+      }
+      return { rows: [], quality: { complete: true, reason: null, received: 0, expected: 0 } };
+    }
+    if (path === "/stage-history") return { rows: [], quality: { complete: true, reason: null, received: 0, expected: 0 } };
+    if (path === "/companies/search") return { rows: [{ id: 10, title: "company-10" }], quality: { complete: true, reason: null, received: 1, expected: null } };
+    return { rows: [], quality: { complete: true, reason: null, received: 0, expected: 0 } };
+  } };
+  const result = await buildDetailSnapshot(portal, ref, filters, "02", {}, { now });
+  assert.equal(result.quality.sources.closedDeals.complete, true);
+  assert.deepEqual(result.deals.map(d => d.id), [10]);
+});
