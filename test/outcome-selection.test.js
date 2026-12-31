@@ -165,3 +165,33 @@ test("CR-03: access denial must propagate", async () => {
     { status: 403 }
   );
 });
+
+
+test("CR-03: diagnostic detail identifies incomplete source", async () => {
+  const portal = {
+    async pagedResult() {
+      return { rows: [], quality: { complete: false, reason: "row_limit" } };
+    }
+  };
+  const result = await resolveOutcomeIds(portal, selection, range);
+  assert.equal(result.complete, false);
+  assert.equal(result.reason, "outcome_source_incomplete");
+  assert.deepEqual(result.detail, { step: "history_window", source: "/stage-history", cause: "row_limit" });
+});
+
+test("CR-03: diagnostic detail identifies search mismatch field", async () => {
+  const outside = {
+    id: 9, closedAt: "2026-09-01T00:00:00.000Z", updatedAt: "2026-09-01T00:00:00.000Z",
+    categoryId: 7, assignedById: 2, stageSemanticId: "S"
+  };
+  const portal = {
+    async pagedResult(path) {
+      if (path === "/stage-history") return { rows: [], quality: { complete: true } };
+      return { rows: [outside], quality: { complete: true } };
+    }
+  };
+  const result = await resolveOutcomeIds(portal, selection, range);
+  assert.equal(result.complete, false);
+  assert.equal(result.reason, "outcome_search_mismatch");
+  assert.deepEqual(result.detail, { check: "closedAt", outside: "before" });
+});

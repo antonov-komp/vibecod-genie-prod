@@ -365,7 +365,7 @@ function renderNoAccess(me, scope) {
   showState(null);
 }
 
-async function loadScreen({ silent = false } = {}) {
+async function loadScreen({ silent = false, attempt = 0 } = {}) {
   if (state.sessionLost) return;
   const requestId = ++state.requestId;
   state.loading = true;
@@ -384,7 +384,7 @@ async function loadScreen({ silent = false } = {}) {
 
     const delay = Math.min(
       10000,
-      Math.max(1000, Number(json.retryAfterMs) || 3000)
+      Math.max(800, Number(json.retryAfterMs) || 1500)
     );
 
     setTimeout(() => {
@@ -393,7 +393,7 @@ async function loadScreen({ silent = false } = {}) {
         requestId === state.requestId &&
         !state.loading
       ) {
-        void loadScreen({ silent: true });
+        void loadScreen({ silent: true, attempt });
       }
     }, delay);
 
@@ -407,6 +407,16 @@ async function loadScreen({ silent = false } = {}) {
     await pollProgress();
     return;
   }
+  if (!res.ok && attempt < 4 && (json?.temporary || res.status === 429 || res.status >= 502)) {
+    showState((json?.error || "Данные временно недоступны.") + " Повторяем загрузку…", "info");
+    const delay = Math.min(6000, 1200 * (attempt + 1));
+    setTimeout(() => {
+      if (!state.sessionLost && requestId === state.requestId && !state.loading) {
+        void loadScreen({ silent: true, attempt: attempt + 1 });
+      }
+    }, delay);
+    return;
+  }
   if (!res.ok) {
     showState(json?.error || `Не удалось загрузить экран (${res.status})`, "error");
     if (!state.data) renderLoader(json?.freshness?.progress ?? state.lastProgress, json?.error ?? null, json?.kind ?? null);
@@ -416,11 +426,17 @@ async function loadScreen({ silent = false } = {}) {
   state.data = json;
   state.lastBuiltAt = json.freshness?.builtAt ?? null;
   showState(json.freshness?.warning, json.freshness?.warning ? "info" : null);
+  updateAutoFunnelLabel();
   renderScreen();
   // Короткий повтор только для агрегатного ответа, пока фоновая
   // детализация конкретного экрана не завершилась. Смена фильтра отменяет показ.
-  if(json.freshness?.quality?.detailsPending){
-    setTimeout(()=>{if(!state.sessionLost&&requestId===state.requestId&&!state.loading)void loadScreen({silent:true});},2000);
+  if (json.freshness?.quality?.detailsPending && attempt < 30) {
+    showState("Детализация догружается…", "info");
+    setTimeout(() => {
+      if (!state.sessionLost && requestId === state.requestId && !state.loading) {
+        void loadScreen({ silent: true, attempt: attempt + 1 });
+      }
+    }, 2500);
   }
 }
 
@@ -475,6 +491,19 @@ function renderFilters() {
   manager.value = state.filters.managerId;
 
   $("#portalLine").textContent = "Bitrix24 · сделки";
+}
+
+function updateAutoFunnelLabel() {
+  const select = $("#fFunnel");
+  if (!select) return;
+  const auto = select.querySelector('option[value="auto"]');
+  if (!auto) return;
+  const resolved = state.data?.filters?.categoryId;
+  const funnel = resolved == null
+    ? null
+    : (state.meta?.funnels ?? []).find((f) => Number(f.id) === Number(resolved));
+  auto.textContent = funnel ? `Самая активная — ${funnel.name}` : "Самая активная";
+  if (state.filters.categoryId === "auto") select.value = "auto";
 }
 
 function renderMetaError(message) {

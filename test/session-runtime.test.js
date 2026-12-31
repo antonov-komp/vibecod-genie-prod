@@ -83,7 +83,7 @@ test("сборщик пробрасывает 401/403 на каждом исто
 test("HTTP: реальные маршруты под двумя сотрудниками, поздняя сборка, временный сбой и отзыв ключа", async t => {
   const dir = await mkdtemp(join(tmpdir(), "pult-session-test-"));
   const oldFetch = globalThis.fetch;
-  const env = { DATA_DIR: dir, VIBE_APP_KEY: "vibe_app_fixture", VIBE_API_BASE_URL: "https://vibecode.bitrix24.tech/v1", BITRIX_PORTAL_DOMAIN: "fixture.example", PULT_LOCAL_ADMIN: "1", PULT_ADMIN_IDS: "1" };
+  const env = { DATA_DIR: dir, VIBE_APP_KEY: "vibe_app_fixture", VIBE_API_BASE_URL: "https://vibecode.bitrix24.tech/v1", BITRIX_PORTAL_DOMAIN: "fixture.example", PULT_LOCAL_ADMIN: "1", PULT_ADMIN_IDS: "1", INLINE_WAIT_MS: "40" };
   const date = new Date().toISOString();
   const plan = { metric:"REVENUE", periodType:"MONTH", periodFrom:date.slice(0,8)+"01", periodTo:date.slice(0,10), status:"ACTIVE" };
   await writeFile(join(dir,"settings.json"), JSON.stringify({version:1,bindings:[1,2].map(targetId => ({targetId,targetType:"USER",categoryId:7}))}));
@@ -246,6 +246,29 @@ test("HTTP: реальные маршруты под двумя сотрудни
   assert.equal(calls.filter(c=>c.token===b&&c.path==="/deals/search").length,before);
   await req("/api/screen/12?categoryId=7&managerId=2",b);
   assert.ok(calls.some(c=>c.token===b&&c.path==="/deals/search"&&c.body.filter.assignedById===2));
+  // Ручное обновление снимка при неизменном справочнике не сбрасывает кэш экранов.
+  const refreshToken = "Bearer vibe_session_refreshcache";
+  await wait(refreshToken, p => p.json.ready);
+  let warmScreen;
+  for (let i = 0; i < 100; i++) {
+    warmScreen = await req("/api/screen/01?categoryId=7", refreshToken);
+    if (warmScreen.status === 200 && !warmScreen.json.freshness.quality.detailsPending) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(warmScreen.status, 200);
+  assert.equal(warmScreen.json.freshness.quality.detailsPending, false);
+  const aggBefore = calls.filter(c=>c.token===refreshToken&&c.path==="/deals/aggregate").length;
+  const detailBefore = calls.filter(c=>c.token===refreshToken&&c.path==="/deals/search"&&c.body?.select?.includes("title")).length;
+  const refreshAnswer = await req("/api/refresh", refreshToken, {method:"POST"});
+  assert.equal(refreshAnswer.status, 202);
+  assert.equal(refreshAnswer.json.throttled, false);
+  const refreshed = await wait(refreshToken, p => !p.json.building);
+  assert.equal(refreshed.json.ready, true);
+  const afterRefreshScreen = await req("/api/screen/01?categoryId=7", refreshToken);
+  assert.equal(afterRefreshScreen.status, 200);
+  assert.equal(afterRefreshScreen.json.freshness.quality.detailsPending, false);
+  assert.equal(calls.filter(c=>c.token===refreshToken&&c.path==="/deals/aggregate").length, aggBefore, "refresh must keep aggregate cache");
+  assert.equal(calls.filter(c=>c.token===refreshToken&&c.path==="/deals/search"&&c.body?.select?.includes("title")).length, detailBefore, "refresh must keep detail cache");
   // Aggregate 422 is not a fabricated zero or a fallback to the detail sample.
   failures.set(b,{path:"/deals/aggregate",status:422,code:"AGGREGATION_LIMIT_EXCEEDED"});
   const partial=await req("/api/screen/01?categoryId=7&managerId=2",b);
@@ -324,6 +347,14 @@ test("HTTP: реальные маршруты под двумя сотрудни
     const retry = await req(slowRoute, slowToken);
     assert.equal(retry.status, 202);
     assert.equal(detailCalls(), beforeRetry);
+
+    const queuedDetail1 = await req("/api/screen/09?categoryId=7", slowToken);
+    assert.equal(queuedDetail1.status, 202);
+    assert.equal(queuedDetail1.json.kind, "detail_pending");
+
+    const queuedDetail2 = await req("/api/screen/10?categoryId=7", slowToken);
+    assert.equal(queuedDetail2.status, 202);
+    assert.equal(queuedDetail2.json.kind, "detail_pending");
   } finally {
     releaseSlow();
     gate = null;
@@ -339,6 +370,16 @@ test("HTTP: реальные маршруты под двумя сотрудни
 
   assert.equal(completed.status, 200);
   assert.equal(completed.json.kpi.revenue, 100);
+
+  for (const extraRoute of ["/api/screen/09?categoryId=7", "/api/screen/10?categoryId=7"]) {
+    let extra;
+    for (let i = 0; i < 100; i++) {
+      extra = await req(extraRoute, slowToken);
+      if (extra.status !== 202) break;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(extra.status, 200, extraRoute);
+  }
 
   const slowAggregateToken = "Bearer vibe_session_slowaggregate";
 
@@ -373,6 +414,13 @@ test("HTTP: реальные маршруты под двумя сотрудни
     assert.equal(retry.status, 202);
     assert.equal(aggregateCalls(), beforeRetry);
 
+    const queuedAggregate1 = await req("/api/screen/04?categoryId=7&managerId=2", slowAggregateToken);
+    assert.equal(queuedAggregate1.status, 202);
+    assert.equal(queuedAggregate1.json.kind, "query_pending");
+
+    const queuedAggregate2 = await req("/api/screen/01?categoryId=7&managerId=1", slowAggregateToken);
+    assert.equal(queuedAggregate2.status, 202);
+    assert.equal(queuedAggregate2.json.kind, "query_pending");
   } finally {
     releaseAggregate();
     aggregateGate = null;
@@ -388,6 +436,16 @@ test("HTTP: реальные маршруты под двумя сотрудни
 
   assert.equal(aggregateDone.status, 200);
   assert.equal(aggregateDone.json.kpi.revenue, 100);
+
+  for (const extraRoute of ["/api/screen/04?categoryId=7&managerId=2", "/api/screen/01?categoryId=7&managerId=1"]) {
+    let extra;
+    for (let i = 0; i < 100; i++) {
+      extra = await req(extraRoute, slowAggregateToken);
+      if (extra.status !== 202) break;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(extra.status, 200, extraRoute);
+  }
 
   const beforeCached = aggregateCalls();
 

@@ -23,6 +23,7 @@ import { createAuthenticatedPortalContext, VIBE_API_BASE_URL } from "./lib/porta
 import { accessStatus, createSessionCache, isTemporaryPortalFailure } from "./lib/session-cache.js";
 import { createSettingsStore, SettingsConflict } from "./lib/settings.js";
 import { buildSnapshot, buildDetailSnapshot, detailProfile, detailCacheKey, SNAPSHOT_STEPS } from "./lib/snapshot.js";
+import { createSlots, READ_JOB_TTL_MS as DEFAULT_READ_JOB_TTL_MS, DETAIL_TTL_MS as DEFAULT_DETAIL_TTL_MS, INLINE_WAIT_MS as DEFAULT_INLINE_WAIT_MS } from "./lib/work-queue.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -37,8 +38,11 @@ const DATA_DIR = process.env.DATA_DIR || (existsSync("/data") ? "/data" : path.j
 const PORTAL_TIMEOUT_MS = Number(process.env.PORTAL_TIMEOUT_MS || 180_000);
 const REFRESH_MS = Math.max(1000, Number(process.env.REFRESH_MS) || 5 * 60_000);
 const RETRY_MS = 30_000;
-const DETAIL_TTL_MS = 120_000;
-const DETAIL_CACHE_MAX = 6;
+const DETAIL_TTL_MS = Math.max(1000, Number(process.env.DETAIL_TTL_MS) || DEFAULT_DETAIL_TTL_MS);
+const READ_JOB_TTL_MS = Math.max(1000, Number(process.env.READ_JOB_TTL_MS) || DEFAULT_READ_JOB_TTL_MS);
+const INLINE_WAIT_MS = Math.max(10, Number(process.env.INLINE_WAIT_MS) || DEFAULT_INLINE_WAIT_MS);
+const DETAIL_CACHE_MAX = 16;
+const READ_JOB_MAX = 24;
 
 // Кто имеет право открывать приложение в iframe: платформа Вайбкода и сам портал.
 // Широкий `*` отключает защиту от clickjacking, поэтому origin'ы перечислены явно.
@@ -100,6 +104,15 @@ function freshProgress() {
 const cache = createSessionCache({ freshProgress });
 const responseEntries = new WeakMap();
 
+function directorySignature(data) {
+  return JSON.stringify([
+    data.funnels.map((f) => [Number(f.id), f.name]),
+    data.stages.map((s) => [s.categoryId, s.code, s.name, s.sort, s.semantic]),
+    data.users.map((u) => [u.id, u.name, u.departmentIds]),
+    data.departments.map((d) => [String(d.id), d.name, d.sort, d.userIds]),
+  ]);
+}
+
 async function refresh(snapshot, portal) {
   if (snapshot.building || snapshot.invalid) return;
   snapshot.building = true;
@@ -131,8 +144,13 @@ async function refresh(snapshot, portal) {
       },
     });
     if (snapshot.invalid) return;
-    snapshot.details.clear();
-    snapshot.readJobs?.clear();
+    const signature = directorySignature(data);
+    if (snapshot.signature != null && snapshot.signature !== signature) {
+      snapshot.generation = (snapshot.generation ?? 0) + 1;
+      snapshot.details.clear();
+      snapshot.readJobs?.clear();
+    }
+    snapshot.signature = signature;
     snapshot.data = data;
     snapshot.reference = null;
     snapshot.referenceAt = 0;
@@ -169,24 +187,28 @@ function refreshIfDue(snapshot, portal) {
 
 // Кэш только точного профиля экрана/периода и версии локального доступа.
 // Не хранит ключи или REST-клиент после завершения запроса.
-function ensureDetail(snapshot, portal, reference, filters, screen, body, settingsVersion) {
+function scheduleWork(snapshot, kind, task) {
+  const field = kind === "detail" ? "detailSlots" : "readSlots";
+  if (!snapshot[field]) snapshot[field] = createSlots(2);
+  return snapshot[field](task);
+}
+function ensureDetail(snapshot, portal, reference, filters, screen, body, settingsVersion, generation = snapshot.generation) {
   const key = detailCacheKey(screen,filters,body,settingsVersion);
   const now = Date.now();
   const existing=snapshot.details.get(key);
   if(existing && (existing.pending || now-existing.at < (existing.error?RETRY_MS:DETAIL_TTL_MS))) return existing;
   snapshot.details.delete(key);
   for (const [k,v] of snapshot.details) if(!v.pending&&now-v.at>=DETAIL_TTL_MS)snapshot.details.delete(k);
-  if([...snapshot.details.values()].filter(v=>v.pending).length>=2)throw new PortalError("rate_limited","detail queue full",429);
   if(snapshot.details.size>=DETAIL_CACHE_MAX){
-    const evict=[...snapshot.details].find(([,v])=>!v.pending);
-    if(!evict)throw new PortalError("rate_limited","detail queue full",429);
-    snapshot.details.delete(evict[0]);
+    let oldestKey=null, oldestAt=Infinity;
+    for (const [k,v] of snapshot.details) if(!v.pending&&v.at<oldestAt){oldestAt=v.at;oldestKey=k;}
+    if(oldestKey!==null)snapshot.details.delete(oldestKey);
   }
-  const entry={pending:true,at:now,data:null,error:null,promise:null};
+  const entry={pending:true,at:now,data:null,error:null,promise:null,generation};
   snapshot.details.set(key,entry);
   const check = () => {
     if(snapshot.invalid)throw snapshot.invalid;
-    if(snapshot.data!==reference||snapshot.details.get(key)!==entry)throw new PortalError("cache_expired","detail context changed",503);
+    if(snapshot.generation!==generation||snapshot.details.get(key)!==entry)throw new PortalError("cache_expired","detail context changed",503);
   };
   const guarded={pagedResult:async(...args)=>{
     check();
@@ -195,16 +217,25 @@ function ensureDetail(snapshot, portal, reference, filters, screen, body, settin
     check();
     return answer;
   }};
-  entry.promise=buildDetailSnapshot(guarded,scopedSnapshot(reference,filters.scope),filters,screen,body)
-    .then(data=>{check();entry.data=data;})
-    .catch(error=>{
+  const run=async()=>{
+    try {
+      check();
+      const data=await buildDetailSnapshot(guarded,scopedSnapshot(reference,filters.scope),filters,screen,body);
+      check();
+      entry.data=data;
+    } catch(error) {
       entry.error=error;
       if(isPortalAccessDenied(error))cache.deny(error,snapshot);
-    }).finally(()=>{entry.pending=false;entry.at=Date.now();});
+    } finally {
+      entry.pending=false;
+      entry.at=Date.now();
+    }
+  };
+  entry.promise=scheduleWork(snapshot,"detail",run);
   return entry;
 }
-async function waitForDetail(entry, timeoutMs = 500) {
-  if (!entry.pending) return;
+async function waitForDetail(entry, timeoutMs = INLINE_WAIT_MS) {
+  if (!entry.pending || timeoutMs <= 0) return;
 
   let timer;
 
@@ -227,7 +258,7 @@ function pendingDetails(reference, entry) {
 }
 
 function ensureReadJob(
-  snapshot, reference, settingsVersion, key, portal, work
+  snapshot, reference, settingsVersion, key, portal, work, generation = snapshot.generation
 ) {
   if (snapshot.invalid) throw snapshot.invalid;
 
@@ -236,9 +267,9 @@ function ensureReadJob(
 
   for (const [id, job] of jobs) {
     if (
-      job.reference !== reference ||
+      job.generation !== snapshot.generation ||
       job.settingsVersion !== settingsVersion ||
-      (!job.pending && now - job.completedAt >= 15000)
+      (!job.pending && now - job.completedAt >= READ_JOB_TTL_MS)
     ) {
       jobs.delete(id);
     }
@@ -247,22 +278,20 @@ function ensureReadJob(
   const existing = jobs.get(key);
   if (existing) return existing;
 
-  if ([...jobs.values()].filter(job => job.pending).length >= 2) {
-    throw new PortalError("rate_limited", "read queue full", 429);
-  }
-
-  if (jobs.size >= 8) {
-    const removable = [...jobs].find(([, job]) => !job.pending);
-
-    if (!removable) {
-      throw new PortalError("rate_limited", "read queue full", 429);
+  if (jobs.size >= READ_JOB_MAX) {
+    let oldestId = null;
+    let oldestAt = Infinity;
+    for (const [id, job] of jobs) {
+      if (!job.pending && job.completedAt < oldestAt) {
+        oldestAt = job.completedAt;
+        oldestId = id;
+      }
     }
-
-    jobs.delete(removable[0]);
+    if (oldestId !== null) jobs.delete(oldestId);
   }
 
   const entry = {
-    reference,
+    generation,
     settingsVersion,
     pending: true,
     data: null,
@@ -277,7 +306,7 @@ function ensureReadJob(
     if (snapshot.invalid) throw snapshot.invalid;
 
     if (
-      (snapshot.data ?? snapshot.reference) !== reference ||
+      snapshot.generation !== generation ||
       jobs.get(key) !== entry
     ) {
       throw new PortalError("cache_expired", "read context changed", 503);
@@ -303,7 +332,7 @@ function ensureReadJob(
     ])
   );
 
-  entry.promise = (async () => {
+  entry.promise = scheduleWork(snapshot, "read", async () => {
     try {
       await check();
       const result = await work(guarded);
@@ -319,7 +348,7 @@ function ensureReadJob(
       entry.pending = false;
       entry.completedAt = Date.now();
     }
-  })();
+  });
 
   return entry;
 }
@@ -1662,6 +1691,9 @@ export const server = http.createServer(async (req, res) => {
       const screen = url.pathname.split("/").pop();
       const snap = snapshotOrWait(res, snapshot, screen === "01" || screen === "04");
       if (!snap) return;
+      const generation = snapshot.generation;
+      const inlineDeadline = Date.now() + INLINE_WAIT_MS;
+      const waitLeft = () => Math.max(0, inlineDeadline - Date.now());
       const scope = await scopeFor(snap, identity);
       if (scope.mode === "NONE") {
         sendJson(res, 403, { ...noAccessBody(scope), scope: { mode: scope.mode } });
@@ -1679,19 +1711,19 @@ export const server = http.createServer(async (req, res) => {
 
         const job = ensureReadJob(
           snapshot, snap, settingsVersion, autoKey,
-          portal, guarded => autoCategory(guarded, snap, filters)
+          portal, guarded => autoCategory(guarded, snap, filters), generation
         );
 
-        await waitForDetail(job);
+        await waitForDetail(job, waitLeft());
 
         if (snapshot.invalid) throw snapshot.invalid;
         if (!(await contextCurrent())) return;
 
-        if (job.pending || (snapshot.data ?? snapshot.reference) !== snap) {
+        if (job.pending || job.generation !== snapshot.generation) {
           sendJson(res, 202, {
             kind: "query_pending",
             error: "Данные ещё готовятся.",
-            retryAfterMs: 3000,
+            retryAfterMs: 1500,
             freshness: freshness(snapshot),
           });
           return;
@@ -1728,7 +1760,7 @@ export const server = http.createServer(async (req, res) => {
       const scoped = scopedSnapshot(snap, scope);
       // Агрегаты независимы от медленной выборки и не ждут её.
       const aggregateScreen=screen==="01"||screen==="04";
-      const detail = ensureDetail(snapshot,portal,snap,filters,screen,{},settingsVersion);
+      const detail = ensureDetail(snapshot,portal,snap,filters,screen,{},settingsVersion,generation);
       let aggregate = null;
 
       if (aggregateScreen) {
@@ -1739,19 +1771,19 @@ export const server = http.createServer(async (req, res) => {
         const job = ensureReadJob(
           snapshot, snap, settingsVersion, aggregateKey,
           portal,
-          guarded => loadDealAggregates(guarded, scoped, filters)
+          guarded => loadDealAggregates(guarded, scoped, filters), generation
         );
 
-        await waitForDetail(job);
+        await waitForDetail(job, waitLeft());
 
         if (snapshot.invalid) throw snapshot.invalid;
         if (!(await contextCurrent())) return;
 
-        if (job.pending || (snapshot.data ?? snapshot.reference) !== snap) {
+        if (job.pending || job.generation !== snapshot.generation) {
           sendJson(res, 202, {
             kind: "query_pending",
             error: "Данные ещё готовятся.",
-            retryAfterMs: 3000,
+            retryAfterMs: 1500,
             freshness: freshness(snapshot),
           });
           return;
@@ -1761,29 +1793,50 @@ export const server = http.createServer(async (req, res) => {
 
         aggregate = job.data;
       }
-      if (!aggregateScreen) {
-        await waitForDetail(detail);
-
+      if (aggregateScreen) {
+        await waitForDetail(detail, waitLeft());
         if (snapshot.invalid) throw snapshot.invalid;
-
-        if (detail.pending) {
-          if (!(await contextCurrent())) {
-            if (snapshot.invalid) throw snapshot.invalid;
-            return;
-          }
-
+        if (!(await contextCurrent())) return;
+        if (detail.generation !== snapshot.generation || detail.error?.kind === "cache_expired") {
           sendJson(res, 202, {
             kind: "detail_pending",
             error: "Подготавливаем детализацию экрана.",
-            retryAfterMs: 3000,
+            retryAfterMs: 1500,
             freshness: freshness(snapshot),
           });
-
+          return;
+        }
+      } else {
+        await waitForDetail(detail, waitLeft());
+        if (snapshot.invalid) throw snapshot.invalid;
+        if (!(await contextCurrent())) {
+          if (snapshot.invalid) throw snapshot.invalid;
+          return;
+        }
+        if (detail.pending || detail.generation !== snapshot.generation) {
+          sendJson(res, 202, {
+            kind: "detail_pending",
+            error: "Подготавливаем детализацию экрана.",
+            retryAfterMs: 1500,
+            freshness: freshness(snapshot),
+          });
           return;
         }
       }
       if(snapshot.invalid)throw snapshot.invalid;
-      if(!aggregateScreen&&detail.error){if(!(await contextCurrent())){if(snapshot.invalid)throw snapshot.invalid;return;}throw detail.error;}
+      if(!aggregateScreen&&detail.error){
+        if(!(await contextCurrent())){if(snapshot.invalid)throw snapshot.invalid;return;}
+        if(detail.error.kind === "cache_expired"){
+          sendJson(res, 202, {
+            kind: "detail_pending",
+            error: "Подготавливаем детализацию экрана.",
+            retryAfterMs: 1500,
+            freshness: freshness(snapshot),
+          });
+          return;
+        }
+        throw detail.error;
+      }
       const detailSnap=detail.data??pendingDetails(scoped,detail);
       if(!aggregateScreen&&detailSnap.quality.detailsUnavailable){sendJson(res,422,{error:"Не удалось определить достоверную область детализации",kind:"invalid_filter",quality:publicQuality(detailSnap.quality)});return;}
       const incompatible=detailSnap.quality.moneyDetailsUnavailable===true;
@@ -1799,6 +1852,9 @@ export const server = http.createServer(async (req, res) => {
     if (url.pathname === "/api/deals" && req.method === "POST") {
       const snap = snapshotOrWait(res, snapshot);
       if (!snap) return;
+      const generation = snapshot.generation;
+      const inlineDeadline = Date.now() + INLINE_WAIT_MS;
+      const waitLeft = () => Math.max(0, inlineDeadline - Date.now());
       const body = await readJsonBody(req);
       const scope = await scopeFor(snap, identity);
       if (scope.mode === "NONE") {
@@ -1843,19 +1899,19 @@ export const server = http.createServer(async (req, res) => {
 
         const job = ensureReadJob(
           snapshot, snap, settingsVersion, autoKey,
-          portal, guarded => autoCategory(guarded, snap, filters)
+          portal, guarded => autoCategory(guarded, snap, filters), generation
         );
 
-        await waitForDetail(job);
+        await waitForDetail(job, waitLeft());
 
         if (snapshot.invalid) throw snapshot.invalid;
         if (!(await contextCurrent())) return;
 
-        if (job.pending || snapshot.data !== snap) {
+        if (job.pending || job.generation !== snapshot.generation) {
           sendJson(res, 202, {
             kind: "query_pending",
             error: "Данные ещё готовятся.",
-            retryAfterMs: 3000,
+            retryAfterMs: 1500,
             freshness: freshness(snapshot),
           });
           return;
@@ -1865,24 +1921,36 @@ export const server = http.createServer(async (req, res) => {
 
         filters.categoryId = job.data;
       }
-      const detail=ensureDetail(snapshot,portal,snap,filters,"drill",body,settingsVersion);
+      const detail=ensureDetail(snapshot,portal,snap,filters,"drill",body,settingsVersion,generation);
 
-      await waitForDetail(detail);
+      await waitForDetail(detail, waitLeft());
 
       if (snapshot.invalid) throw snapshot.invalid;
       if (!(await contextCurrent())) return;
 
-      if (detail.pending || snapshot.data !== snap) {
+      if (detail.pending || detail.generation !== snapshot.generation) {
         sendJson(res, 202, {
           kind: "detail_pending",
           error: "Данные ещё готовятся.",
-          retryAfterMs: 3000,
+          retryAfterMs: 1500,
           freshness: freshness(snapshot),
         });
         return;
       }
       if(snapshot.invalid)throw snapshot.invalid;
-      if(detail.error){if(!(await contextCurrent())){if(snapshot.invalid)throw snapshot.invalid;return;}throw detail.error;}
+      if(detail.error){
+        if(!(await contextCurrent())){if(snapshot.invalid)throw snapshot.invalid;return;}
+        if(detail.error.kind === "cache_expired"){
+          sendJson(res, 202, {
+            kind: "detail_pending",
+            error: "Данные ещё готовятся.",
+            retryAfterMs: 1500,
+            freshness: freshness(snapshot),
+          });
+          return;
+        }
+        throw detail.error;
+      }
       if(detail.data.quality.detailsUnavailable){sendJson(res,422,{error:"Не удалось определить достоверную область детализации",kind:"invalid_filter",quality:publicQuality(detail.data.quality)});return;}
       const q=detail.data.quality;
       if((body.mode==="no-movement"&&!q.historyAvailable)||(body.mode==="attention"&&(["no-next","overdue","silent"].includes(body.signal)&&!q.activitiesAvailable||body.signal==="stuck"&&!q.historyAvailable))){
